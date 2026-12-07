@@ -49,6 +49,24 @@ void amr_mission_set_odom(AmrMission *m, const AmrPose *odom)
     m->odom = *odom;
 }
 
+static bool path_reaches_target_clear(const AmrMission *m, float gx, float gy)
+{
+    if (m->path.count == 0 || m->path_idx >= m->path.count) return false;
+    if (dist_pose(m->path.x[m->path.count - 1], m->path.y[m->path.count - 1], gx, gy) >= AMR_GOAL_TOL_M) {
+        return false;
+    }
+    for (uint16_t i = m->path_idx; i < m->path.count; ++i) {
+        int cx, cy;
+        if (!amr_map_xy_to_cell(m->path.x[i], m->path.y[i], &cx, &cy)) return false;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (amr_map_cell_occupied(&m->map, cx + dx, cy + dy)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool plan_with_frontier(AmrMission *m, float tx, float ty)
 {
     amr_service_work(true);
@@ -207,11 +225,16 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     }
 
     /* Planning. Give the first scans time to land: planning on an empty map
-     * produces a straight line through unmapped walls. A plan is refreshed
-     * only on an event (no plan yet, blocked, stuck, arena changed) because a
-     * maze does not move, and each refresh costs a turn on the spot. */
-    bool need_plan = ((m->path.count == 0) || m->replan_now ||
-                      (m->replan_timer >= AMR_REPLAN_PERIOD)) &&
+     * produces a straight line through unmapped walls. Keep following a clear
+     * path that already reaches the goal instead of stopping every 2.5 s. */
+    float target_x = (m->state == AMR_STATE_RETURN) ? m->start.x : m->goal.x;
+    float target_y = (m->state == AMR_STATE_RETURN) ? m->start.y : m->goal.y;
+    bool periodic_replan = (m->replan_timer >= AMR_REPLAN_PERIOD);
+    if (periodic_replan && path_reaches_target_clear(m, target_x, target_y)) {
+        m->replan_timer = 0.0f;
+        periodic_replan = false;
+    }
+    bool need_plan = ((m->path.count == 0) || m->replan_now || periodic_replan) &&
                      (m->map_updates >= 10u);
 
     if (m->path.count > 0 && m->path_idx + 1 >= m->path.count) {

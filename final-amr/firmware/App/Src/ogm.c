@@ -338,9 +338,10 @@ static bool cell_frontier(const AmrMap *map, int cx, int cy)
 
 #define FRONTIER_QUEUE 768
 
-bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
-                              float goal_x, float goal_y, AmrFrontierFilter eligible,
-                              const void *context, float *out_x, float *out_y)
+static bool frontier_search(const AmrMap *map, float from_x, float from_y,
+                            float goal_x, float goal_y, AmrFrontierFilter eligible,
+                            AmrFrontierCost path_cost, const void *context,
+                            float *out_x, float *out_y)
 {
     static uint16_t queue[FRONTIER_QUEUE];
     static uint8_t visited[MAP_N / 8];
@@ -412,14 +413,20 @@ bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
          * cell that is closest to the centroid. */
         int best_i = -1;
         float best_d = 1.0e9f;
+        float best_path = 0.0f;
         for (int k = 0; k < tail; ++k) {
             int idx = queue[k];
             int mx = idx % AMR_MAP_W;
             int my = idx / AMR_MAP_W;
             float px = AMR_MAP_OX + ((float)mx + 0.5f) * AMR_MAP_RES;
             float py = AMR_MAP_OY + ((float)my + 0.5f) * AMR_MAP_RES;
+            float pc = 0.0f;
             if (eligible && !eligible(px, py, context)) {
                 continue;
+            }
+            if (path_cost) {
+                pc = path_cost(px, py, context);
+                if (pc < 0.0f) continue;
             }
             float dx = px - cx_w;
             float dy = py - cy_w;
@@ -427,6 +434,7 @@ bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
             if (d2 < best_d) {
                 best_d = d2;
                 best_i = idx;
+                best_path = pc;
             }
         }
         if (best_i < 0) {
@@ -434,9 +442,10 @@ bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
         }
         amr_map_cell_to_xy(best_i % AMR_MAP_W, best_i / AMR_MAP_W, &cx_w, &cy_w);
 
-        float d = amr_hypotf(cx_w - from_x, cy_w - from_y);
+        float d = path_cost ? best_path : amr_hypotf(cx_w - from_x, cy_w - from_y);
         float dg = amr_hypotf(cx_w - goal_x, cy_w - goal_y);
-        float score = (float)count / (1.0f + 0.35f * d + dg);
+        int eff_count = count > 8 ? 8 : count;
+        float score = (float)eff_count / (0.5f + d + 0.8f * dg);
         if (score > best_score) {
             best_score = score;
             *out_x = cx_w;
@@ -447,9 +456,25 @@ bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
     return found;
 }
 
+bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
+                               float goal_x, float goal_y, AmrFrontierFilter eligible,
+                               const void *context, float *out_x, float *out_y)
+{
+    return frontier_search(map, from_x, from_y, goal_x, goal_y, eligible, NULL, context,
+                           out_x, out_y);
+}
+
+bool amr_map_frontier_scored(const AmrMap *map, float from_x, float from_y,
+                             float goal_x, float goal_y, AmrFrontierCost path_cost,
+                             const void *context, float *out_x, float *out_y)
+{
+    return frontier_search(map, from_x, from_y, goal_x, goal_y, NULL, path_cost, context,
+                           out_x, out_y);
+}
+
 bool amr_map_frontier(const AmrMap *map, float from_x, float from_y,
                       float goal_x, float goal_y, float *out_x, float *out_y)
 {
-    return amr_map_frontier_filtered(map, from_x, from_y, goal_x, goal_y,
-                                     NULL, NULL, out_x, out_y);
+    return frontier_search(map, from_x, from_y, goal_x, goal_y, NULL, NULL, NULL,
+                           out_x, out_y);
 }

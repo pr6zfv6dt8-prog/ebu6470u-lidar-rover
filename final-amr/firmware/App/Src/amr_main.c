@@ -118,6 +118,8 @@ static AmrCmd nav_cmd;
 static float nav_yaw_trim;
 static uint32_t drive_last_ms;
 static uint8_t oled_flush_left;
+static bool bench_active;
+static bool wheels_still = true;
 
 static void panic(const char *tag)
 {
@@ -219,7 +221,19 @@ static void imu_step(void)
         filtered = median;
         data[12] = (uint8_t)((uint16_t)filtered >> 8);
         data[13] = (uint8_t)((uint16_t)filtered & 0xFFu);
-        (void)imu_heading_update(&imu, data, now);
+        {
+            float prev_deg = imu.degrees;
+            int updated = imu_heading_update(&imu, data, now);
+            if (updated) {
+                float corr = imu.gyro_dps[2] - imu.bias_dps;
+                if (!started && !bench_active && wheels_still && amr_absf(corr) < 1.5f) {
+                    imu.bias_dps += 0.02f * corr;
+                    imu.degrees = prev_deg;
+                    corr = 0.0f;
+                }
+                imu_gz_dps = corr;
+            }
+        }
         imu_theta = imu.degrees * 0.017453293f;
         ++imu_samples;
     } else {
@@ -337,6 +351,7 @@ static void drive_sample(uint32_t now)
     if (dt < 0.005f) dt = 0.005f;
 
     amr_motor_read(&left_counts, &right_counts);
+    wheels_still = (left_counts == 0 && right_counts == 0);
     dl = (float)left_counts / AMR_LEFT_COUNTS_PER_M;
     dr = (float)right_counts / AMR_RIGHT_COUNTS_PER_M;
     dbg_dl_sum += dl;
@@ -1080,25 +1095,36 @@ int main(void)
             nav_cmd = (AmrCmd){ 0.0f, 0.0f };
             nav_yaw_trim = 0.0f;
             amr_motor_hold();
+            odom_pose = mission.pose;
+            theta_ref = amr_wrap_pi(imu_theta - mission.pose.theta);
+            theta_prev = mission.pose.theta;
+            mission.odom = mission.pose;
+            mission.last_odom = mission.pose;
             amr_mission_set_goal(&mission, goal_x, goal_y);
             amr_vcp_printf("BT: GOAL %.2f,%.2f\r\n", cx, cy);
             break;
         case AMR_BT_FORWARD:
             started = false;
             amr_vcp_printf("BT: FORWARD %.3f\r\n", cx);
+            bench_active = true;
             bench_drive(cx);
+            bench_active = false;
             drive_resync();
             break;
         case AMR_BT_TURN:
             started = false;
             amr_vcp_printf("BT: TURN %.0f\r\n", cx);
+            bench_active = true;
             bench_turn(cx);
+            bench_active = false;
             drive_resync();
             break;
         case AMR_BT_COURSE:
             started = false;
             amr_vcp_printf("BT: COURSE %.2f %.0f\r\n", cx, cy);
+            bench_active = true;
             bench_course(cx, cy);
+            bench_active = false;
             drive_resync();
             break;
         case AMR_BT_VIEW:
@@ -1166,10 +1192,12 @@ int main(void)
             break;
         case AMR_BT_QRUN:
             amr_vcp_printf("BT: Q run n=%d\r\n", path_n);
+            bench_active = true;
             for (int i = 0; i < path_n; ++i) {
                 if (amr_estop_latched()) break;
                 bench_course(path_m[i], path_d[i]);
             }
+            bench_active = false;
             amr_motor_hold();
             drive_resync();
             amr_vcp_printf("BT: Q done pose=%.2f,%.2f,%.1f\r\n", (double)odom_pose.x,

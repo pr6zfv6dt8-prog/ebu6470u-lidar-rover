@@ -46,11 +46,15 @@ bool amr_map_segment_free(const AmrMap *map, float x0, float y0, float x1, float
  * right way instead of clearing the arena uniformly. An optional filter can
  * restrict eligible representatives to reachable navigation cells. */
 typedef bool (*AmrFrontierFilter)(float x, float y, const void *context);
+typedef float (*AmrFrontierCost)(float x, float y, const void *context);
 bool amr_map_frontier(const AmrMap *map, float from_x, float from_y,
                       float goal_x, float goal_y, float *out_x, float *out_y);
 bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
                                float goal_x, float goal_y, AmrFrontierFilter eligible,
                                const void *context, float *out_x, float *out_y);
+bool amr_map_frontier_scored(const AmrMap *map, float from_x, float from_y,
+                             float goal_x, float goal_y, AmrFrontierCost path_cost,
+                             const void *context, float *out_x, float *out_y);
 
 /* Count of cells currently marked occupied (diagnostics). */
 uint16_t amr_map_occupied_count(const AmrMap *map);

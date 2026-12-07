@@ -293,11 +293,14 @@ static int find_start(const AmrMap *map, float sx, float sy)
     return -1;
 }
 
-static bool reached_frontier(float x, float y, const void *context)
+static float frontier_path_m(float x, float y, const void *context)
 {
     int start = *(const int *)context;
     int node = nav_index(x, y);
-    return node >= 0 && node != start && (closed[node >> 3] & (uint8_t)(1u << (node & 7)));
+    if (node < 0 || node == start || !(closed[node >> 3] & (uint8_t)(1u << (node & 7)))) {
+        return -1.0f;
+    }
+    return (float)g_score[node] * (NAV_RES / 10.0f);
 }
 
 static bool write_path(int start, int target, float gx, float gy, AmrPath *path)
@@ -364,8 +367,8 @@ static bool plan_route(const AmrMap *map, float sx, float sy, float gx, float gy
 
     float fx;
     float fy;
-    if (explore && amr_map_frontier_filtered(map, sx, sy, gx, gy, reached_frontier,
-                                             &start, &fx, &fy)) {
+    if (explore && amr_map_frontier_scored(map, sx, sy, gx, gy, frontier_path_m,
+                                           &start, &fx, &fy)) {
         int frontier = nav_index(fx, fy);
         nav_center(frontier % NAV_W, frontier / NAV_W, &fx, &fy);
         return write_path(start, frontier, fx, fy, path);

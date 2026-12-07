@@ -277,6 +277,37 @@ int main(void)
           frontier_y >= 0.0f && frontier_y < AMR_ARENA_SIZE_M,
           "in-maze frontier is selected when padding also has free cells");
 
+    amr_map_reset(&map);
+    /* Corridor ahead (x=2.85..3.25, y=0.95..2.55) bounded by walls, with an open frontier
+     * ahead at y=0.95 and a wide frontier around the corner at x=1.55, y=2.25..2.55.
+     * Path-cost scoring must continue forward to y=0.95 instead of U-turning back. */
+    for (int y = 0; y < AMR_MAP_H; ++y) {
+        for (int x = 0; x < AMR_MAP_W; ++x) {
+            float wx, wy;
+            amr_map_cell_to_xy(x, y, &wx, &wy);
+            if ((wx >= 2.70f && wx <= 3.40f && wy >= 0.95f && wy <= 2.70f) ||
+                (wx >= 1.55f && wx <= 3.40f && wy >= 2.10f && wy <= 2.70f)) {
+                map.lo[y * AMR_MAP_W + x] = AMR_LO_MAX;
+            }
+        }
+    }
+    mark_free_box(&map, 2.85f, 3.25f, 0.95f, 2.55f);
+    mark_free_box(&map, 1.55f, 3.25f, 2.25f, 2.55f);
+    amr_map_rebuild_distance(&map);
+    ok = amr_plan_maze_path(&map, 3.05f, 1.55f, 2.45f, 1.75f, &path);
+    check(ok && path.count > 1 && path.y[path.count - 1] < 1.50f,
+          "path-cost frontier scoring continues forward instead of U-turning to a behind-wall frontier");
+
+    amr_mission_init(&mission, &start, &(AmrPose){1.05f, 0.35f, 0.0f});
+    mark_free_box(&mission.map, 0.20f, 1.38f, 0.20f, 0.49f);
+    mission.map_updates = 10;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    uint16_t replans_before = mission.replans;
+    mission.replan_timer = AMR_REPLAN_PERIOD;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(mission.replans == replans_before && mission.path.count > 0,
+          "clear path reaching the goal skips needless periodic replanning");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }
