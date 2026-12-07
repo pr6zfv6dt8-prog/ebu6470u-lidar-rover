@@ -1,0 +1,209 @@
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "astar.h"
+#include "dwa.h"
+#include "icp.h"
+#include "mission.h"
+#include "ogm.h"
+
+static int failures;
+static int work_calls;
+static int planning_calls;
+
+static void count_work(bool planning)
+{
+    ++work_calls;
+    if (planning) ++planning_calls;
+}
+
+static void check(int cond, const char *what)
+{
+    printf("%s: %s\n", cond ? "PASS" : "FAIL", what);
+    if (!cond) {
+        ++failures;
+    }
+}
+
+static void feed_wall(AmrMap *map, float px, float py, float pth, float wall_x)
+{
+    AmrScanPoint pts[181];
+    int n = 0;
+    for (int deg = -90; deg <= 90; deg += 1) {
+        float a = (float)deg * 3.14159265f / 180.0f;
+        float range = (wall_x - px) / cosf(a);
+        if (range > 0.05f && range < 4.0f) {
+            pts[n].angle_rad = a;
+            pts[n].range_m = range;
+            ++n;
+        }
+    }
+    amr_map_integrate_scan(map, px, py, pth, pts, n);
+}
+
+static void mark_free_box(AmrMap *map, float x0, float x1, float y0, float y1)
+{
+    int left, right, bottom, top;
+    if (!amr_map_xy_to_cell(x0, y0, &left, &bottom) ||
+        !amr_map_xy_to_cell(x1, y1, &right, &top)) {
+        return;
+    }
+    for (int y = bottom; y <= top; ++y) {
+        for (int x = left; x <= right; ++x) {
+            map->lo[y * AMR_MAP_W + x] = AMR_LO_MIN;
+        }
+    }
+}
+
+static AmrCmd avoid_wall(float heading)
+{
+    static AmrMission mission;
+    AmrPose start = { 1.0f, 1.0f, heading };
+    AmrPose goal = { start.x + 0.7f * cosf(heading), start.y + 0.7f * sinf(heading), 0.0f };
+    amr_mission_init(&mission, &start, &goal);
+    mission.path.count = 1;
+    mission.path.x[0] = goal.x;
+    mission.path.y[0] = goal.y;
+    AmrScanPoint scan[] = {
+        { .angle_rad = -0.13f, .range_m = 0.20f },
+        { .angle_rad = 0.52f, .range_m = 0.70f },
+    };
+    return amr_mission_step(&mission, scan, 2, AMR_CTRL_DT);
+}
+
+int main(void)
+{
+    static AmrMap map;
+    static AmrPath path;
+
+    amr_map_reset(&map);
+
+    feed_wall(&map, 0.35f, 0.35f, 0.0f, 1.05f);
+    amr_map_rebuild_distance(&map);
+
+    check(amr_map_occupied_count(&map) > 5, "wall cells marked occupied");
+    check(amr_map_xy_dist(&map, 1.05f, 0.35f) > 200, "occupied cell is lethal");
+    check(amr_map_xy_dist(&map, 0.55f, 0.35f) < 60, "distance grows away from wall");
+
+    int ok = amr_plan_path(&map, 0.30f, 0.30f, 1.50f, 3.20f, true, &path);
+    check(ok && path.count >= 1, "A* returns a path in unknown space");
+    check(ok && fabsf(path.x[path.count - 1] - 1.50f) < 0.001f, "path ends at requested goal");
+
+    AmrPose pose = { 0.30f, 0.30f, 0.0f };
+    AmrDwaResult dwa = amr_dwa_compute(&map, &pose, 0.0f, 0.0f, 1.0f, 0.30f);
+    check(dwa.valid && dwa.cmd.v > 0.0f, "DWA produces forward motion in free space");
+
+    amr_map_reset(&map);
+    mark_free_box(&map, 0.20f, 0.68f, 0.20f, 0.49f);
+    mark_free_box(&map, 1.00f, 1.38f, 0.20f, 0.49f);
+    amr_map_rebuild_distance(&map);
+    check(!amr_plan_path(&map, 0.35f, 0.35f, 1.05f, 0.35f, false, &path),
+          "known-only route does not cross the unknown gap between observed regions");
+    ok = amr_plan_maze_path(&map, 0.35f, 0.35f, 1.05f, 0.35f, &path);
+    check(ok && path.count > 1 && path.x[path.count - 1] < 0.7f,
+          "maze planner selects a reachable frontier before the unknown gap");
+    amr_set_work_service(count_work);
+    work_calls = 0;
+    ok = amr_plan_maze_path(&map, 0.35f, 0.35f, 1.05f, 0.35f, &path);
+    check(ok && work_calls > AMR_MAP_H,
+          "frontier search services hardware while exploring the map");
+    amr_set_work_service(NULL);
+
+    AmrPose start = { 0.35f, 0.35f, 0.0f };
+    AmrPose goal = { 3.15f, 3.15f, 0.0f };
+    static AmrMission mission;
+    amr_mission_init(&mission, &start, &goal);
+    check(mission.state == AMR_STATE_TO_EXIT, "mission starts in TO_EXIT");
+    check(strcmp(amr_state_name(mission.state), "TO_EXIT") == 0, "state name matches");
+
+    mark_free_box(&mission.map, 0.20f, 1.38f, 0.20f, 0.49f);
+    mission.map_updates = 10;
+    mission.goal = (AmrPose){1.05f, 0.35f, 0.0f};
+    planning_calls = 0;
+    amr_set_work_service(count_work);
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(planning_calls == 1 && mission.path.count > 0,
+          "mission notifies hardware before executing a planning pass");
+    amr_set_work_service(NULL);
+    amr_mission_init(&mission, &start, &goal);
+
+    AmrCmd avoidance = avoid_wall(0.0f);
+    AmrCmd rotated = avoid_wall(1.5707963f);
+    check(avoidance.v == 0.0f && avoidance.w > 0.0f,
+          "nearby frontal wall permits steering without driving forward");
+    check(rotated.v == 0.0f && fabsf(avoidance.w - rotated.w) < 0.001f,
+          "rotating the map frame preserves the robot-relative steering command");
+
+    mission.path.count = 1;
+    mission.path.x[0] = 1.05f;
+    mission.path.y[0] = start.y;
+    AmrScanPoint close_returns[] = {
+        { .angle_rad = -0.13f, .range_m = 0.12f },
+        { .angle_rad = -1.67f, .range_m = 0.18f },
+    };
+    AmrClearance sweep = {0};
+    amr_clearance_observe(&sweep, -1.67f, 1.12f);
+    AmrCmd no_gap = amr_mission_step(&mission, close_returns, 1, AMR_CTRL_DT);
+    check(no_gap.v == 0.0f && no_gap.w == 0.0f,
+          "near a wall the rover holds if all other directions are unobserved");
+    AmrCmd known_gap = amr_mission_step_with_clearance(&mission, close_returns, 1, &sweep, AMR_CTRL_DT);
+    check(known_gap.v == 0.0f && known_gap.w < 0.0f,
+          "a measured opening in the completed sweep can guide a near-wall turn");
+    AmrCmd closed_gap = amr_mission_step_with_clearance(&mission, close_returns, 2, &sweep, AMR_CTRL_DT);
+    check(closed_gap.v == 0.0f && closed_gap.w == 0.0f,
+          "a new nearby return takes priority over the completed sweep");
+
+    mission.path.count = 4;
+    mission.path.x[0] = start.x;
+    mission.path.y[0] = start.y;
+    mission.path.x[1] = 0.49f;
+    mission.path.y[1] = start.y;
+    mission.path.x[2] = 0.49f;
+    mission.path.y[2] = 0.49f;
+    mission.path.x[3] = 0.49f;
+    mission.path.y[3] = 0.77f;
+    AmrCmd turn_approach = amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(mission.path_idx == 1 && turn_approach.v > 0.0f && fabsf(turn_approach.w) < 0.001f,
+          "path following keeps the next waypoint when the corner shortcut is unexplored");
+
+    mission.pose = (AmrPose){ 3.10f, 3.15f, 1.57f };
+    mission.odom = mission.pose;
+    mission.last_odom = mission.pose;
+    mission.state = AMR_STATE_DONE;
+    mission.exit_reached = true;
+    mission.map.lo[AMR_MAP_W + 1] = AMR_LO_HIT;
+    mission.map_updates = 42;
+    mission.path.count = 4;
+    amr_mission_set_goal(&mission, start.x, start.y);
+    check(mission.goal.x == start.x && mission.goal.y == start.y &&
+          mission.state == AMR_STATE_TO_EXIT && !mission.exit_reached &&
+          mission.path.count == 0 && mission.replan_now,
+          "retargeting starts a fresh leg");
+    check(mission.pose.x == 3.10f && mission.pose.theta == 1.57f &&
+          mission.last_odom.theta == 1.57f && mission.map_updates == 42 &&
+          mission.map.lo[AMR_MAP_W + 1] == AMR_LO_HIT,
+          "retargeting preserves pose, heading, and occupancy map");
+
+    amr_map_reset(&map);
+    for (int i = 0; i < 5; ++i) {
+        map.lo[(20 + i) * AMR_MAP_W + 8] = AMR_LO_MIN;
+        map.lo[(20 + i) * AMR_MAP_W + 92] = AMR_LO_MIN;
+    }
+    float frontier_x;
+    float frontier_y;
+    check(!amr_map_frontier(&map, start.x, start.y, goal.x, goal.y,
+                            &frontier_x, &frontier_y),
+          "frontiers in map padding are ignored");
+    for (int i = 0; i < 3; ++i) {
+        map.lo[(20 + i) * AMR_MAP_W + 15] = AMR_LO_MIN;
+    }
+    ok = amr_map_frontier(&map, start.x, start.y, goal.x, goal.y,
+                          &frontier_x, &frontier_y);
+    check(ok && frontier_x >= 0.0f && frontier_x < AMR_ARENA_SIZE_M &&
+          frontier_y >= 0.0f && frontier_y < AMR_ARENA_SIZE_M,
+          "in-maze frontier is selected when padding also has free cells");
+
+    printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
+    return failures ? 1 : 0;
+}

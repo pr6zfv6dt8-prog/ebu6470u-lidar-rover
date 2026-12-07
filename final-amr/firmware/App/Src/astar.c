@@ -1,0 +1,367 @@
+#include "astar.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+int amr_plan_diag = 0;
+
+/*
+ * Global planning runs on a 14 cm navigation grid derived from the 5 cm
+ * occupancy map. 14 cm is 0.70/5, so on the 5 x 5 competition arena the cell
+ * centres fall exactly on corridor centrelines: free cells form a one-cell
+ * wide graph that mirrors the maze instead of skimming the walls. A coarse
+ * cell is traversable only when the clearance transform says the base fits.
+ */
+#define NAV_RES 0.14f
+#define NAV_W 25
+#define NAV_H 25
+#define NAV_OX 0.0f
+#define NAV_OY 0.0f
+#define NAV_N (NAV_W * NAV_H)
+#define HEAP_MAX (NAV_N * 4)
+#define INF_G 0xFFFFu
+#define MIN_CLEAR_CM 16
+#define RELAXED_CLEAR_CM 12
+#define UNKNOWN_COST 30
+
+static uint16_t g_score[NAV_N];
+static uint16_t parent[NAV_N];
+static uint16_t heap[HEAP_MAX];
+static uint8_t closed[(NAV_N + 7) / 8];
+static bool relaxed_mode;
+
+static void map_cell_of(float x, float y, int *mx, int *my)
+{
+    *mx = (int)floorf((x - AMR_MAP_OX) / AMR_MAP_RES);
+    *my = (int)floorf((y - AMR_MAP_OY) / AMR_MAP_RES);
+}
+
+static void nav_center(int nx, int ny, float *x, float *y)
+{
+    *x = NAV_OX + ((float)nx + 0.5f) * NAV_RES;
+    *y = NAV_OY + ((float)ny + 0.5f) * NAV_RES;
+}
+
+static int nav_index(float x, float y)
+{
+    int nx = (int)floorf((x - NAV_OX) / NAV_RES);
+    int ny = (int)floorf((y - NAV_OY) / NAV_RES);
+    if (nx < 0 || nx >= NAV_W || ny < 0 || ny >= NAV_H) return -1;
+    return ny * NAV_W + nx;
+}
+
+/* True when the map cell under this navigation cell has never been seen. */
+static bool nav_unknown(const AmrMap *map, int nx, int ny)
+{
+    int fx;
+    int fy;
+    float cx;
+    float cy;
+
+    nav_center(nx, ny, &cx, &cy);
+    map_cell_of(cx, cy, &fx, &fy);
+    if (!amr_map_inside(fx, fy)) {
+        return false;
+    }
+    return map->lo[fy * AMR_MAP_W + fx] > -6;
+}
+
+static bool coarse_cell(const AmrMap *map, int nx, int ny, bool allow_unknown)
+{
+    int fx;
+    int fy;
+    int lo;
+    int clearance = relaxed_mode ? RELAXED_CLEAR_CM : MIN_CLEAR_CM;
+    float cx;
+    float cy;
+
+    if (nx < 0 || nx >= NAV_W || ny < 0 || ny >= NAV_H) return false;
+    nav_center(nx, ny, &cx, &cy);
+    map_cell_of(cx, cy, &fx, &fy);
+    if (!amr_map_inside(fx, fy)) return false;
+
+    lo = map->lo[fy * AMR_MAP_W + fx];
+    if (lo > AMR_LO_OCCUPIED) return false;
+    if (lo > -6) return allow_unknown;
+    return map->dist[fy * AMR_MAP_W + fx] > clearance;
+}
+
+static bool coarse_start(const AmrMap *map, int nx, int ny)
+{
+    int fx;
+    int fy;
+    float cx;
+    float cy;
+
+    if (nx < 0 || nx >= NAV_W || ny < 0 || ny >= NAV_H) {
+        return false;
+    }
+    nav_center(nx, ny, &cx, &cy);
+    map_cell_of(cx, cy, &fx, &fy);
+    if (!amr_map_inside(fx, fy)) {
+        return false;
+    }
+    return map->lo[fy * AMR_MAP_W + fx] <= AMR_LO_OCCUPIED;
+}
+
+static bool goal_reachable(const AmrMap *map, float gx, float gy, bool allow_unknown)
+{
+    int fx;
+    int fy;
+    int lo;
+
+    map_cell_of(gx, gy, &fx, &fy);
+    if (!amr_map_inside(fx, fy)) return false;
+    lo = map->lo[fy * AMR_MAP_W + fx];
+    if (lo > AMR_LO_OCCUPIED) return false;
+    return allow_unknown || (lo <= -6 && map->dist[fy * AMR_MAP_W + fx] > RELAXED_CLEAR_CM);
+}
+
+static int heuristic(int ax, int ay, int bx, int by)
+{
+    int dx = abs(ax - bx);
+    int dy = abs(ay - by);
+    int dmin = dx < dy ? dx : dy;
+    int dmax = dx < dy ? dy : dx;
+    return 10 * dmax + 4 * dmin;
+}
+
+static void heap_swap(uint16_t *a, uint16_t *b)
+{
+    uint16_t t = *a;
+    *a = *b;
+    *b = t;
+}
+
+static int heap_less(int gx, int gy, uint16_t a, uint16_t b)
+{
+    int fa = (int)g_score[a] + heuristic(a % NAV_W, a / NAV_W, gx, gy);
+    int fb = (int)g_score[b] + heuristic(b % NAV_W, b / NAV_W, gx, gy);
+    return fa < fb;
+}
+
+static void heap_push(int gx, int gy, int *size, uint16_t value)
+{
+    if (*size >= HEAP_MAX) {
+        return;
+    }
+    int i = (*size)++;
+    heap[i] = value;
+    while (i > 0) {
+        int p = (i - 1) / 2;
+        if (!heap_less(gx, gy, heap[i], heap[p])) {
+            break;
+        }
+        heap_swap(&heap[i], &heap[p]);
+        i = p;
+    }
+}
+
+static uint16_t heap_pop(int gx, int gy, int *size)
+{
+    uint16_t top = heap[0];
+    heap[0] = heap[--(*size)];
+    int i = 0;
+    for (;;) {
+        int l = 2 * i + 1;
+        int r = l + 1;
+        int best = i;
+        if (l < *size && heap_less(gx, gy, heap[l], heap[best])) {
+            best = l;
+        }
+        if (r < *size && heap_less(gx, gy, heap[r], heap[best])) {
+            best = r;
+        }
+        if (best == i) {
+            break;
+        }
+        heap_swap(&heap[i], &heap[best]);
+        i = best;
+    }
+    return top;
+}
+
+static bool search(const AmrMap *map, int start, int target, bool stop_at_target, bool allow_unknown)
+{
+    int gnx = target % NAV_W;
+    int gny = target / NAV_W;
+    int heap_size = 0;
+    bool found = false;
+    static const int nx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    static const int ny[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    static const int cost[8] = { 10, 10, 10, 10, 14, 14, 14, 14 };
+
+    for (int i = 0; i < NAV_N; ++i) {
+        g_score[i] = INF_G;
+        parent[i] = 0xFFFF;
+    }
+    memset(closed, 0, sizeof(closed));
+
+    g_score[start] = 0;
+    heap_push(gnx, gny, &heap_size, (uint16_t)start);
+
+    while (heap_size > 0) {
+        amr_service_work(false);
+        int cur = heap_pop(gnx, gny, &heap_size);
+        int cx, cy;
+        if (closed[cur >> 3] & (uint8_t)(1u << (cur & 7))) {
+            continue;
+        }
+        closed[cur >> 3] |= (uint8_t)(1u << (cur & 7));
+        if (stop_at_target && cur == target) {
+            found = true;
+            break;
+        }
+
+        cx = cur % NAV_W;
+        cy = cur / NAV_W;
+        for (int k = 0; k < 8; ++k) {
+            int ax = cx + nx[k];
+            int ay = cy + ny[k];
+            int ai = ay * NAV_W + ax;
+            int extra = 0;
+            int ng;
+
+            if ((unsigned)ai >= (unsigned)NAV_N) {
+                continue;
+            }
+            bool endpoint = allow_unknown && (cur == start || ai == target);
+            if (endpoint ? !coarse_start(map, ax, ay)
+                         : !coarse_cell(map, ax, ay, allow_unknown)) {
+                continue;
+            }
+            if (k >= 4 && !endpoint) {
+                if (!coarse_cell(map, cx + nx[k], cy, allow_unknown) ||
+                    !coarse_cell(map, cx, cy + ny[k], allow_unknown)) {
+                    continue;
+                }
+            }
+            if (closed[ai >> 3] & (uint8_t)(1u << (ai & 7))) {
+                continue;
+            }
+            if (nav_unknown(map, ax, ay)) {
+                extra = UNKNOWN_COST;
+            }
+            ng = (int)g_score[cur] + cost[k] + extra;
+            if (ng < (int)g_score[ai]) {
+                g_score[ai] = (uint16_t)ng;
+                parent[ai] = (uint16_t)cur;
+                heap_push(gnx, gny, &heap_size, (uint16_t)ai);
+            }
+        }
+    }
+    return found;
+}
+
+static int find_start(const AmrMap *map, float sx, float sy)
+{
+    int snx = (int)floorf((sx - NAV_OX) / NAV_RES);
+    int sny = (int)floorf((sy - NAV_OY) / NAV_RES);
+    if (coarse_start(map, snx, sny)) {
+        return sny * NAV_W + snx;
+    }
+
+    /* If the projected centre is occupied, check its immediate neighbours. */
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (coarse_cell(map, snx + dx, sny + dy, false)) {
+                return (sny + dy) * NAV_W + snx + dx;
+            }
+        }
+    }
+    return -1;
+}
+
+static bool reached_frontier(float x, float y, const void *context)
+{
+    int start = *(const int *)context;
+    int node = nav_index(x, y);
+    return node >= 0 && node != start && (closed[node >> 3] & (uint8_t)(1u << (node & 7)));
+}
+
+static bool write_path(int start, int target, float gx, float gy, AmrPath *path)
+{
+    int count = 1;
+    int node = target;
+    while (node != start && count < AMR_PATH_MAX) {
+        node = parent[node];
+        if (node >= NAV_N) {
+            amr_plan_diag = 4;
+            return false;
+        }
+        ++count;
+    }
+    if (node != start) {
+        amr_plan_diag = 5;
+        return false;
+    }
+
+    node = target;
+    for (int i = count - 1; i >= 0; --i) {
+        nav_center(node % NAV_W, node / NAV_W, &path->x[i], &path->y[i]);
+        node = parent[node];
+    }
+    path->count = (uint16_t)count;
+    path->x[count - 1] = gx;
+    path->y[count - 1] = gy;
+    amr_plan_diag = 0;
+    return true;
+}
+
+static bool plan_route(const AmrMap *map, float sx, float sy, float gx, float gy,
+                       bool allow_unknown, bool explore, AmrPath *path)
+{
+    path->count = 0;
+    int target = nav_index(gx, gy);
+    if (target < 0) {
+        amr_plan_diag = 6;
+        return false;
+    }
+    int start = find_start(map, sx, sy);
+    if (start < 0) {
+        amr_plan_diag = 1;
+        return false;
+    }
+    bool goal_available = goal_reachable(map, gx, gy, allow_unknown);
+    if (!goal_available && !explore) {
+        amr_plan_diag = 2;
+        return false;
+    }
+
+    if (goal_available && search(map, start, target, true, allow_unknown)) {
+        return write_path(start, target, gx, gy, path);
+    }
+
+    /* Retry above the robot radius, preserving the unknown-cell policy.
+     * If the goal is unavailable, the search marks all reachable candidates. */
+    relaxed_mode = true;
+    bool found = search(map, start, target, goal_available, allow_unknown);
+    relaxed_mode = false;
+    if (found) {
+        return write_path(start, target, gx, gy, path);
+    }
+
+    float fx;
+    float fy;
+    if (explore && amr_map_frontier_filtered(map, sx, sy, gx, gy, reached_frontier,
+                                             &start, &fx, &fy)) {
+        int frontier = nav_index(fx, fy);
+        nav_center(frontier % NAV_W, frontier / NAV_W, &fx, &fy);
+        return write_path(start, frontier, fx, fy, path);
+    }
+    amr_plan_diag = goal_available ? 3 : 2;
+    return false;
+}
+
+bool amr_plan_path(const AmrMap *map, float sx, float sy, float gx, float gy,
+                   bool allow_unknown, AmrPath *path)
+{
+    return plan_route(map, sx, sy, gx, gy, allow_unknown, false, path);
+}
+
+bool amr_plan_maze_path(const AmrMap *map, float sx, float sy, float gx, float gy,
+                       AmrPath *path)
+{
+    return plan_route(map, sx, sy, gx, gy, false, true, path);
+}
