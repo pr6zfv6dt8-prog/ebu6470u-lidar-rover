@@ -134,6 +134,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     predicted.theta = amr_wrap_pi(m->pose.theta + dth);
     m->last_odom = m->odom;
 
+#if AMR_ENABLE_ICP
     bool icp_gate = (amr_absf(m->last_cmd.v) > 0.05f) && (amr_absf(m->last_cmd.w) < 0.40f);
     if (do_map && icp_gate && amr_map_occupied_count(&m->map) > 40) {
         AmrIcpResult icp;
@@ -153,10 +154,16 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
         m->pose = predicted;
         m->icp.valid = false;
     }
+#else
+    m->pose = predicted;
+    m->icp.valid = false;
+#endif
 
     /* Mapping runs at 10 Hz; the control loop may call this faster. */
     if (do_map) {
-        amr_map_integrate_scan(&m->map, m->pose.x, m->pose.y, m->pose.theta, scan, count);
+        if (scan && count > 0) {
+            amr_map_integrate_scan(&m->map, m->pose.x, m->pose.y, m->pose.theta, scan, count);
+        }
         m->map_updates++;
     }
 

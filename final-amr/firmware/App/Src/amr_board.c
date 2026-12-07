@@ -219,40 +219,18 @@ static void apply_wheel(TIM_TypeDef *timer, GPIO_TypeDef *port, unsigned dir_pin
     *previous_sign = sign;
 }
 
+void amr_motor_set_dt(float left_mps, float right_mps, float measured_left, float measured_right,
+                      float dt)
+{
+    int left_duty = amr_wheel_pi_duty(left_mps, measured_left, dt, &left_trim, &left_prev_sign);
+    int right_duty = amr_wheel_pi_duty(right_mps, measured_right, dt, &right_trim, &right_prev_sign);
+    apply_wheel(TIM3, GPIOA, 5, left_duty * AMR_LEFT_MOTOR_SIGN, &left_sign);
+    apply_wheel(TIM4, GPIOB, 7, right_duty * AMR_RIGHT_MOTOR_SIGN, &right_sign);
+}
+
 void amr_motor_set(float left_mps, float right_mps, float measured_left, float measured_right)
 {
-    float request[2] = { left_mps, right_mps };
-    float measured[2] = { measured_left * 1000.0f, measured_right * 1000.0f };
-    float *trim[2] = { &left_trim, &right_trim };
-    int *prev[2] = { &left_prev_sign, &right_prev_sign };
-    int duty[2];
-    int i;
-
-    for (i = 0; i < 2; ++i) {
-        float target = request[i] * 1000.0f;
-        int sign = (target > 0.0f) - (target < 0.0f);
-        float speed_request = (target < 0.0f) ? -target : target;
-        float error, candidate, output;
-
-        if (speed_request < 7.0f) sign = 0;
-        if (sign != *prev[i]) *trim[i] = 0.0f;
-        *prev[i] = sign;
-        if (sign == 0) {
-            duty[i] = 0;
-            continue;
-        }
-        error = speed_request - (float)sign * measured[i];
-        candidate = *trim[i] + 0.12f * error;
-        if (candidate > 220.0f) candidate = 220.0f;
-        if (candidate < -220.0f) candidate = -220.0f;
-        output = 300.0f + 2.0f * error + candidate;
-        if (output < 0.0f) output = 0.0f;
-        if (output > (float)AMR_MAX_DUTY_PERMILLE) output = (float)AMR_MAX_DUTY_PERMILLE;
-        if (error < 0.0f || output < (float)AMR_MAX_DUTY_PERMILLE) *trim[i] = candidate;
-        duty[i] = sign * (int)output;
-    }
-    apply_wheel(TIM3, GPIOA, 5, duty[0] * AMR_LEFT_MOTOR_SIGN, &left_sign);
-    apply_wheel(TIM4, GPIOB, 7, duty[1] * AMR_RIGHT_MOTOR_SIGN, &right_sign);
+    amr_motor_set_dt(left_mps, right_mps, measured_left, measured_right, 0.010f);
 }
 
 void amr_motor_read(int32_t *left, int32_t *right)

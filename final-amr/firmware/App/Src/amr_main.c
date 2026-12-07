@@ -21,6 +21,7 @@ enum {
     CORE_HZ = 16000000,
     IMU_ADDRESS = 0x68,
     IMU_PERIOD_MS = 10,
+    DRIVE_MS = 10,
     CONTROL_MS = 20,
     REPORT_MS = 1000,
     SCAN_BINS = 240
@@ -73,6 +74,28 @@ static const AmrClearance *recent_sweep(uint32_t now)
 {
     return sweep_available && (uint32_t)(now - sweep_completed_at) < 160u ? &completed_sweep : NULL;
 }
+
+static void keep_closer(float *dst, float src)
+{
+    if (src > 0.0f && (*dst == 0.0f || src < *dst)) *dst = src;
+}
+
+static bool live_clearance(uint32_t now, AmrClearance *out)
+{
+    const AmrClearance *base = recent_sweep(now);
+    if (!base) return false;
+    *out = *base;
+    if (sweep_started && sweep_has_return) {
+        for (int i = 0; i < AMR_CLEARANCE_SECTORS; ++i) {
+            keep_closer(&out->sectors[i], sweep_in_progress.sectors[i]);
+        }
+        keep_closer(&out->front, sweep_in_progress.front);
+        keep_closer(&out->left, sweep_in_progress.left);
+        keep_closer(&out->right, sweep_in_progress.right);
+    }
+    return true;
+}
+
 static volatile bool started;
 static volatile float imu_theta;
 static volatile uint32_t imu_samples, imu_errors, imu_bad;
@@ -81,6 +104,7 @@ static ImuHeading imu;
 static unsigned imu_pending_config;
 static bool imu_configured;
 static uint32_t imu_resume_at;
+static uint32_t imu_due;
 static int dump_row = -1;
 static bool dump_mirror;
 #define BT_MAP_N (AMR_MAP_W / 2)
@@ -90,6 +114,10 @@ static float path_m[PATH_MAX];
 static float path_d[PATH_MAX];
 static int path_n;
 static bool navigation_paused;
+static AmrCmd nav_cmd;
+static float nav_yaw_trim;
+static uint32_t drive_last_ms;
+static uint8_t oled_flush_left;
 
 static void panic(const char *tag)
 {
@@ -271,26 +299,6 @@ static int take_scan(AmrScanPoint *out)
     return count;
 }
 
-static void navigation_service(bool planning)
-{
-    static uint32_t sampled_at;
-    uint32_t now = HAL_GetTick();
-    if (planning) {
-        amr_motor_hold();
-        navigation_paused = true;
-    }
-    if ((uint32_t)(now - sampled_at) < IMU_PERIOD_MS) return;
-    sampled_at = now;
-    amr_wdg_kick();
-    amr_safety_step(now);
-    if (amr_estop_latched()) {
-        started = false;
-        amr_motor_hold();
-    }
-    if (imu_configured || (int32_t)(now - imu_resume_at) >= 0) imu_step();
-    amr_lidar_poll(lidar_point, NULL);
-}
-
 static AmrPose odom_pose = { 0.35f, 1.05f, 0.0f };
 static float theta_prev;
 static float theta_ref;
@@ -302,44 +310,35 @@ static AmrScanPoint map_pend[AMR_SCAN_MAX];
 static int map_pend_n, map_pend_i;
 static float map_px, map_py, map_pth;
 
-/* Fold the current sweep into the map at the dead-reckoned pose. Only the bench
-   moves call this: control_step owns the same job while the mission is idle.
-   The ray-cast is spread over several 10 ms ticks so it never stalls motion. */
-static void map_tick(void)
+static void drive_resync(void)
 {
-    int slice;
+    uint32_t now = HAL_GetTick();
+    int32_t l, r;
 
-    if (map_pend_i >= map_pend_n && (HAL_GetTick() - map_tick_at) >= 100u) {
-        map_tick_at = HAL_GetTick();
-        map_pend_n = take_scan(map_pend);
-        map_pend_i = 0;
-        map_px = odom_pose.x;
-        map_py = odom_pose.y;
-        map_pth = odom_pose.theta;
-        amr_mission_set_odom(&mission, &odom_pose);
-    }
-    if (map_pend_i >= map_pend_n) return;
-
-    slice = map_pend_n - map_pend_i;
-    if (slice > 12) slice = 12;
-    amr_map_integrate_scan(&mission.map, map_px, map_py, map_pth, map_pend + map_pend_i,
-                           slice);
-    map_pend_i += slice;
+    amr_motor_read(&l, &r);
+    drive_last_ms = now;
+    imu_due = now + IMU_PERIOD_MS;
+    theta_prev = amr_wrap_pi(imu_theta - theta_ref);
+    odom_pose.theta = theta_prev;
+    nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+    nav_yaw_trim = 0.0f;
 }
 
-static void control_step(float dt)
+static void drive_sample(uint32_t now)
 {
-    static bool previous_button;
     int32_t left_counts, right_counts;
-    float dl, dr, distance, mid_theta, left, right, measured_left, measured_right, cap, rel, dth;
-    AmrScanPoint scan[AMR_SCAN_MAX];
-    int scan_count;
-    bool button;
+    uint32_t elapsed = now - drive_last_ms;
+    float dt, dl, dr, distance, rel, dth, mid_theta;
     AmrCmd cmd;
 
+    if (elapsed < DRIVE_MS) return;
+    drive_last_ms = now;
+    dt = (float)elapsed / 1000.0f;
+    if (dt < 0.005f) dt = 0.005f;
+
     amr_motor_read(&left_counts, &right_counts);
-    dl = left_counts / AMR_LEFT_COUNTS_PER_M;
-    dr = right_counts / AMR_RIGHT_COUNTS_PER_M;
+    dl = (float)left_counts / AMR_LEFT_COUNTS_PER_M;
+    dr = (float)right_counts / AMR_RIGHT_COUNTS_PER_M;
     dbg_dl_sum += dl;
     dbg_dr_sum += dr;
     distance = 0.5f * (dl + dr);
@@ -351,10 +350,125 @@ static void control_step(float dt)
     odom_pose.theta = rel;
     theta_prev = rel;
 
-    button = amr_button_down();
+    if (!started || navigation_paused || amr_estop_latched() ||
+        mission.state == AMR_STATE_DONE || mission.state == AMR_STATE_FAULT ||
+        (amr_fault_bits() & (AMR_FAULT_IMU | AMR_FAULT_LIDAR)) != 0u ||
+        !recent_sweep(now)) {
+        mission.last_cmd = (AmrCmd){ 0.0f, 0.0f };
+        amr_motor_hold();
+        return;
+    }
+
+    cmd = nav_cmd;
+    if (cmd.v > 0.0f && !forward_clear()) {
+        cmd.v = 0.0f;
+        nav_cmd.v = 0.0f;
+    }
+    if (cmd.v == 0.0f && cmd.w == 0.0f) {
+        mission.last_cmd = cmd;
+        amr_motor_hold();
+        return;
+    }
+
+    cmd = amr_navigation_feedback_step(cmd, dth / dt, dt, &nav_yaw_trim);
+    mission.last_cmd = cmd;
+    {
+        float left = cmd.v - cmd.w * AMR_WHEEL_BASE_M * 0.5f;
+        float right = cmd.v + cmd.w * AMR_WHEEL_BASE_M * 0.5f;
+        float cap = AMR_MAX_WHEEL_MPS * amr_knob_scale();
+        left = amr_clampf(left, -cap, cap);
+        right = amr_clampf(right, -cap, cap);
+        amr_motor_set_dt(left, right, dl / dt, dr / dt, dt);
+    }
+}
+
+static void service_sensors(uint32_t now)
+{
+    amr_wdg_kick();
+    amr_safety_step(now);
+    if (amr_estop_latched()) {
+        started = false;
+        nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+        nav_yaw_trim = 0.0f;
+        amr_motor_hold();
+    }
+    if (!imu_configured) {
+        if ((int32_t)(now - imu_resume_at) >= 0) imu_step();
+    } else if ((int32_t)(now - imu_due) >= 0) {
+        imu_due = now + IMU_PERIOD_MS;
+        imu_step();
+    }
+    amr_lidar_poll(lidar_point, NULL);
+    drive_sample(now);
+}
+
+static void navigation_service(bool planning)
+{
+    static uint32_t sampled_at;
+    uint32_t now = HAL_GetTick();
+    if (!started) return;
+    if (planning) {
+        amr_motor_hold();
+        nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+        mission.last_cmd = nav_cmd;
+        navigation_paused = true;
+    } else if ((uint32_t)(now - sampled_at) < 5u) {
+        return;
+    }
+    sampled_at = now;
+    service_sensors(now);
+}
+
+/* Fold the current sweep into the map incrementally so ray-casting never stalls
+   the 10 ms wheel and heading control loop. */
+static void map_tick(void)
+{
+    int slice;
+    uint32_t now = HAL_GetTick();
+
+    if (map_pend_i >= map_pend_n && (uint32_t)(now - map_tick_at) >= 100u) {
+        const AmrPose *pose = started ? &mission.pose : &odom_pose;
+        map_tick_at = now;
+        map_pend_n = take_scan(map_pend);
+        map_pend_i = 0;
+        map_px = pose->x;
+        map_py = pose->y;
+        map_pth = pose->theta;
+        if (!started) {
+            amr_mission_set_odom(&mission, &odom_pose);
+            if (map_pend_n > 0) mission.map_updates++;
+        }
+    }
+    if (map_pend_i >= map_pend_n) return;
+
+    slice = map_pend_n - map_pend_i;
+    if (slice > 20) slice = 20;
+    {
+        uint32_t t0 = HAL_GetTick();
+        amr_map_integrate_scan(&mission.map, map_px, map_py, map_pth, map_pend + map_pend_i,
+                               slice);
+        {
+            uint32_t d = HAL_GetTick() - t0;
+            if (d > dbg_int_ms) dbg_int_ms = d;
+            dbg_map_ms = d;
+        }
+    }
+    map_pend_i += slice;
+}
+
+static void control_step(float dt)
+{
+    static bool previous_button;
+    AmrClearance clearance;
+    const AmrClearance *sweep;
+    bool button = amr_button_down();
+    AmrCmd cmd;
+
     if (amr_estop_latched()) {
         started = false;
         previous_button = button;
+        nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+        nav_yaw_trim = 0.0f;
         amr_motor_hold();
         amr_mission_set_odom(&mission, &odom_pose);
         return;
@@ -363,73 +477,54 @@ static void control_step(float dt)
     if (started && (amr_fault_bits() & (AMR_FAULT_IMU | AMR_FAULT_LIDAR)) != 0u) {
         started = false;
         previous_button = button;
+        nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+        nav_yaw_trim = 0.0f;
         amr_motor_hold();
         amr_mission_set_odom(&mission, &odom_pose);
         return;
     }
-    if (button && !previous_button) started = !started;
+    if (button && !previous_button) {
+        started = !started;
+        if (!started) {
+            nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+            nav_yaw_trim = 0.0f;
+        }
+    }
     previous_button = button;
 
     if (!started) {
-        static float idle_map_timer;
+        nav_cmd = (AmrCmd){ 0.0f, 0.0f };
         amr_motor_hold();
         amr_mission_set_odom(&mission, &odom_pose);
-        idle_map_timer += dt;
-        if (idle_map_timer >= 0.10f) {
-            uint32_t t_a = HAL_GetTick();
-            idle_map_timer = 0.0f;
-            scan_count = take_scan(scan);
-            uint32_t t_b = HAL_GetTick();
-            amr_map_integrate_scan(&mission.map, odom_pose.x, odom_pose.y, odom_pose.theta,
-                                   scan, scan_count);
-            uint32_t t_c = HAL_GetTick();
-            uint32_t t_d = t_c;
-            mission.map_updates++;
-            {
-                uint32_t d = t_d - t_a;
-                if (d > dbg_int_ms) dbg_int_ms = d;
-                dbg_scan_ms = t_b - t_a;
-                dbg_map_ms = t_c - t_b;
-                dbg_reb_ms = t_d - t_c;
-            }
-        }
         return;
     }
+
     amr_mission_set_odom(&mission, &odom_pose);
-    scan_count = take_scan(scan);
-    const AmrClearance *sweep = recent_sweep(HAL_GetTick());
-    if (!sweep || (mission.last_cmd.v > 0.0f && !forward_clear())) {
+    sweep = live_clearance(HAL_GetTick(), &clearance) ? &clearance : NULL;
+    if (!sweep || (nav_cmd.v > 0.0f && !forward_clear())) {
+        nav_cmd.v = 0.0f;
+        if (!sweep) nav_cmd.w = 0.0f;
         amr_motor_hold();
     }
     navigation_paused = false;
-    cmd = amr_mission_step_with_clearance(&mission, scan, scan_count, sweep, dt);
+    cmd = amr_mission_step_with_clearance(&mission, NULL, 0, sweep, dt);
 
     /* Re-read encoder motion and the serviced gyro on the next control tick
      * before driving a newly computed route. Emergency stops take precedence. */
     if (navigation_paused || !started || !recent_sweep(HAL_GetTick())) {
         cmd = (AmrCmd){ 0.0f, 0.0f };
         mission.last_cmd = cmd;
+        navigation_paused = false;
     } else if (cmd.v > 0.0f && !forward_clear()) {
         cmd.v = 0.0f;
         mission.last_cmd.v = 0.0f;
     }
 
-    cmd = amr_navigation_feedback(cmd, dth / dt, dt);
-    mission.last_cmd = cmd;
-    left = cmd.v - cmd.w * AMR_WHEEL_BASE_M * 0.5f;
-    right = cmd.v + cmd.w * AMR_WHEEL_BASE_M * 0.5f;
-    cap = AMR_MAX_WHEEL_MPS * amr_knob_scale();
-    if (left > cap) left = cap;
-    if (left < -cap) left = -cap;
-    if (right > cap) right = cap;
-    if (right < -cap) right = -cap;
-
-    measured_left = dl / dt;
-    measured_right = dr / dt;
+    nav_cmd = cmd;
     if (mission.state == AMR_STATE_DONE || mission.state == AMR_STATE_FAULT) {
+        nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+        nav_yaw_trim = 0.0f;
         amr_motor_hold();
-    } else {
-        amr_motor_set(left, right, measured_left, measured_right);
     }
 }
 
@@ -867,6 +962,7 @@ static void oled_status(void)
     } else {
         amr_oled_text(7, started ? "RUN  BT:GO/X" : "IDLE BT:S/E/GO");
     }
+    oled_flush_left = 8u;
 }
 
 /* Re-seat the run at a new start cell, keeping the arena frame. */
@@ -881,13 +977,17 @@ static void mission_restart(float sx, float sy, float gx, float gy)
     odom_pose.y = sy;
     odom_pose.theta = 0.0f;
     theta_prev = 0.0f;
+    map_pend_n = 0;
+    map_pend_i = 0;
+    navigation_paused = false;
     started = false;
     amr_motor_hold();
+    drive_resync();
 }
 
 int main(void)
 {
-    uint32_t imu_due, control_due, report_due, oled_due, last_control;
+    uint32_t control_due, report_due, oled_due, last_control;
     float goal_x = GOAL_X;
     float goal_y = GOAL_Y;
 
@@ -917,6 +1017,7 @@ int main(void)
     amr_vcp_printf("RST %s\r\n", amr_reset_cause());
     amr_vcp_write("READY: G\r\n");
     imu_due = HAL_GetTick();
+    drive_last_ms = imu_due;
     control_due = imu_due;
     report_due = imu_due;
     oled_due = imu_due;
@@ -927,12 +1028,8 @@ int main(void)
         uint32_t now = HAL_GetTick();
         float cx = 0.0f, cy = 0.0f;
 
-        amr_wdg_kick();
         amr_knob_step(now);
-        amr_safety_step(now);
-        if (amr_estop_latched()) started = false;
-
-        amr_lidar_poll(lidar_point, NULL);
+        service_sensors(now);
 
         if ((uint32_t)imu_samples != imu_seen_samples) {
             imu_seen_samples = imu_samples;
@@ -958,6 +1055,8 @@ int main(void)
             break;
         case AMR_BT_STOP:
             started = false;
+            nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+            nav_yaw_trim = 0.0f;
             amr_motor_hold();
             if (amr_estop_latched()) {
                 amr_estop_clear();
@@ -978,6 +1077,8 @@ int main(void)
             goal_x = cx;
             goal_y = cy;
             started = false;
+            nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+            nav_yaw_trim = 0.0f;
             amr_motor_hold();
             amr_mission_set_goal(&mission, goal_x, goal_y);
             amr_vcp_printf("BT: GOAL %.2f,%.2f\r\n", cx, cy);
@@ -986,29 +1087,35 @@ int main(void)
             started = false;
             amr_vcp_printf("BT: FORWARD %.3f\r\n", cx);
             bench_drive(cx);
+            drive_resync();
             break;
         case AMR_BT_TURN:
             started = false;
             amr_vcp_printf("BT: TURN %.0f\r\n", cx);
             bench_turn(cx);
+            drive_resync();
             break;
         case AMR_BT_COURSE:
             started = false;
             amr_vcp_printf("BT: COURSE %.2f %.0f\r\n", cx, cy);
             bench_course(cx, cy);
+            drive_resync();
             break;
         case AMR_BT_VIEW:
             amr_vcp_write("BT: VIEW\r\n");
             bench_view();
+            drive_resync();
             break;
         case AMR_BT_CAL:
             started = false;
             amr_vcp_write("BT: CAL\r\n");
             bench_cal();
+            drive_resync();
             break;
         case AMR_BT_PULSE:
             started = false;
             bench_duty((int)cx, (int)cy, 1200);
+            drive_resync();
             break;
         case AMR_BT_KNOB:
             amr_knob_set_enabled(!amr_knob_enabled());
@@ -1064,6 +1171,7 @@ int main(void)
                 bench_course(path_m[i], path_d[i]);
             }
             amr_motor_hold();
+            drive_resync();
             amr_vcp_printf("BT: Q done pose=%.2f,%.2f,%.1f\r\n", (double)odom_pose.x,
                            (double)odom_pose.y, (double)(odom_pose.theta * 57.2958f));
             break;
@@ -1121,12 +1229,8 @@ int main(void)
         }
 
         now = HAL_GetTick();
-        if (!imu_configured) {
-            if ((int32_t)(now - imu_resume_at) >= 0) imu_step();
-        } else if ((int32_t)(now - imu_due) >= 0) {
-            imu_due = now + IMU_PERIOD_MS;
-            imu_step();
-        }
+        service_sensors(now);
+        map_tick();
 
         if ((int32_t)(now - control_due) >= 0) {
             float dt = (now - last_control) / 1000.0f;
@@ -1146,9 +1250,10 @@ int main(void)
             oled_status();
         }
 
-        {
+        if (oled_flush_left > 0u) {
             uint32_t t_o0 = HAL_GetTick();
             amr_oled_flush();
+            --oled_flush_left;
             {
                 uint32_t d = HAL_GetTick() - t_o0;
                 if (d > dbg_oled_ms) dbg_oled_ms = d;

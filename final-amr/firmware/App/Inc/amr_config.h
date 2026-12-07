@@ -24,6 +24,9 @@
 
 #define AMR_CTRL_DT 0.020f
 #define AMR_REPLAN_PERIOD 2.50f
+#ifndef AMR_ENABLE_ICP
+#define AMR_ENABLE_ICP 0
+#endif
 
 #define AMR_V_MAX 0.25f
 #define AMR_V_MIN (-0.15f)

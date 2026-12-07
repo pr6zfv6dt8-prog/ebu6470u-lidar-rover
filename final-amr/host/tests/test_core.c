@@ -121,6 +121,37 @@ int main(void)
     check(fabsf(biased_heading) < 0.07f,
           "heading feedback contains a persistent leftward yaw bias in a simple drive model");
 
+    float yaw_trim = 0.0f;
+    float strong_heading = 0.0f;
+    float strong_yaw = 0.0f;
+    for (int tick = 0; tick < 200; ++tick) {
+        AmrCmd requested = { AMR_V_MAX, -2.2f * strong_heading };
+        AmrCmd corrected = amr_navigation_feedback_step(requested, strong_yaw, 0.010f, &yaw_trim);
+        strong_yaw = corrected.w + 0.70f;
+        strong_heading += strong_yaw * 0.010f;
+    }
+    check(fabsf(strong_heading) < 0.03f && yaw_trim < -0.35f,
+          "integral yaw trim eliminates strong persistent leftward drift at 10 ms cadence");
+    float saved_trim = yaw_trim;
+    compensated = amr_navigation_feedback_step((AmrCmd){0.0f, 0.0f}, 1.0f, 0.010f, &yaw_trim);
+    check(compensated.v == 0.0f && compensated.w == 0.0f && fabsf(yaw_trim - saved_trim) < 0.0001f,
+          "planning pause holds still without erasing learned yaw trim");
+    compensated = amr_navigation_feedback_step(straight, 5.0f, 0.50f, &yaw_trim);
+    check(fabsf(yaw_trim - saved_trim) < 0.0001f,
+          "delayed sample does not corrupt learned yaw trim");
+
+    float trim_fast = 0.0f;
+    float trim_slow = 0.0f;
+    int sign_fast = 0;
+    int sign_slow = 0;
+    (void)amr_wheel_pi_duty(0.25f, 0.15f, 0.010f, &trim_fast, &sign_fast);
+    (void)amr_wheel_pi_duty(0.25f, 0.15f, 0.010f, &trim_fast, &sign_fast);
+    (void)amr_wheel_pi_duty(0.25f, 0.15f, 0.020f, &trim_slow, &sign_slow);
+    check(fabsf(trim_fast - trim_slow) < 0.01f && trim_fast > 0.0f,
+          "wheel PI integral scales consistently across 10 ms and 20 ms intervals");
+    check(amr_wheel_pi_duty(0.0f, 0.15f, 0.010f, &trim_fast, &sign_fast) == 0 && trim_fast == 0.0f,
+          "zero wheel target outputs zero duty and resets wheel trim");
+
     amr_map_reset(&map);
     mark_free_box(&map, 0.20f, 0.68f, 0.20f, 0.49f);
     mark_free_box(&map, 1.00f, 1.38f, 0.20f, 0.49f);
