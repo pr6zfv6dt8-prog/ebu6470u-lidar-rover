@@ -58,21 +58,23 @@ static bool sweep_has_return;
 static uint32_t front_sample_at;
 static uint32_t front_obstacle_at;
 static uint32_t front_below_min_count;
+static uint8_t front_obstacle_hits;
 static bool front_sample_seen;
 static bool front_obstacle_seen;
 
 static bool forward_clear(void)
 {
-    /* At roughly 10 revolutions/s, this covers about two scans. */
-    const uint32_t front_window_ms = 200u;
+    /* Keep obstacle hold crisp while tolerating brief LiDAR sweep jitter. */
+    const uint32_t sample_window_ms = 320u;
+    const uint32_t obstacle_window_ms = 180u;
     uint32_t now = HAL_GetTick();
-    return front_sample_seen && (uint32_t)(now - front_sample_at) < front_window_ms &&
-           (!front_obstacle_seen || (uint32_t)(now - front_obstacle_at) >= front_window_ms);
+    return front_sample_seen && (uint32_t)(now - front_sample_at) < sample_window_ms &&
+           (!front_obstacle_seen || (uint32_t)(now - front_obstacle_at) >= obstacle_window_ms);
 }
 
 static const AmrClearance *recent_sweep(uint32_t now)
 {
-    return sweep_available && (uint32_t)(now - sweep_completed_at) < 160u ? &completed_sweep : NULL;
+    return sweep_available && (uint32_t)(now - sweep_completed_at) < 400u ? &completed_sweep : NULL;
 }
 
 static void keep_closer(float *dst, float src)
@@ -258,7 +260,7 @@ static void lidar_point(const LidarPoint *point, void *context)
     /* Wrap from the end of one revolution to the start of the next. The first
      * partial sweep and any sweep interrupted by a long gap are skipped. */
     if ((uint32_t)point->angle_q6 + 180u * 64u < previous_scan_angle) {
-        if (sweep_started && sweep_has_return && (uint32_t)(now - sweep_started_at) <= 180u) {
+        if (sweep_started && sweep_has_return && (uint32_t)(now - sweep_started_at) <= 350u) {
             completed_sweep = sweep_in_progress;
             sweep_completed_at = now;
             sweep_available = true;
@@ -275,13 +277,20 @@ static void lidar_point(const LidarPoint *point, void *context)
         return;
     }
 
-    /* Keep forward clearance across the partial scans drained by take_scan(). */
+    /* Keep forward clearance across the partial scans drained by take_scan().
+     * Require two consecutive hits <= 0.25 m so a single stray glint cannot
+     * false-brake the rover on an open straightaway. */
     if (in_front) {
         front_sample_at = now;
         front_sample_seen = true;
         if (range <= AMR_FRONT_STOP_M) {
-            front_obstacle_at = front_sample_at;
-            front_obstacle_seen = true;
+            if (front_obstacle_hits < 2u) ++front_obstacle_hits;
+            if (front_obstacle_hits >= 2u) {
+                front_obstacle_at = front_sample_at;
+                front_obstacle_seen = true;
+            }
+        } else {
+            front_obstacle_hits = 0u;
         }
     }
 
@@ -371,6 +380,7 @@ static void drive_sample(uint32_t now)
         mission.state == AMR_STATE_DONE || mission.state == AMR_STATE_FAULT ||
         (amr_fault_bits() & (AMR_FAULT_IMU | AMR_FAULT_LIDAR)) != 0u ||
         !recent_sweep(now)) {
+        if (started && !recent_sweep(now)) ++dbg_scan_ms;
         mission.last_cmd = (AmrCmd){ 0.0f, 0.0f };
         nav_v_ramp = 0.0f;
         amr_motor_hold();
@@ -379,6 +389,7 @@ static void drive_sample(uint32_t now)
 
     cmd = nav_cmd;
     if (cmd.v > 0.0f && !forward_clear()) {
+        ++dbg_reb_ms;
         cmd.v = 0.0f;
         nav_cmd.v = 0.0f;
         nav_v_ramp = 0.0f;
@@ -390,7 +401,7 @@ static void drive_sample(uint32_t now)
         return;
     }
     if (cmd.v > nav_v_ramp) {
-        nav_v_ramp += 0.85f * dt;
+        nav_v_ramp += 1.60f * dt;
         if (nav_v_ramp > cmd.v) nav_v_ramp = cmd.v;
         cmd.v = nav_v_ramp;
     } else {
