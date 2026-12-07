@@ -116,6 +116,7 @@ static int path_n;
 static bool navigation_paused;
 static AmrCmd nav_cmd;
 static float nav_yaw_trim;
+static float nav_v_ramp;
 static uint32_t drive_last_ms;
 static uint8_t oled_flush_left;
 static bool bench_active;
@@ -336,6 +337,7 @@ static void drive_resync(void)
     odom_pose.theta = theta_prev;
     nav_cmd = (AmrCmd){ 0.0f, 0.0f };
     nav_yaw_trim = 0.0f;
+    nav_v_ramp = 0.0f;
 }
 
 static void drive_sample(uint32_t now)
@@ -370,6 +372,7 @@ static void drive_sample(uint32_t now)
         (amr_fault_bits() & (AMR_FAULT_IMU | AMR_FAULT_LIDAR)) != 0u ||
         !recent_sweep(now)) {
         mission.last_cmd = (AmrCmd){ 0.0f, 0.0f };
+        nav_v_ramp = 0.0f;
         amr_motor_hold();
         return;
     }
@@ -378,11 +381,20 @@ static void drive_sample(uint32_t now)
     if (cmd.v > 0.0f && !forward_clear()) {
         cmd.v = 0.0f;
         nav_cmd.v = 0.0f;
+        nav_v_ramp = 0.0f;
     }
     if (cmd.v == 0.0f && cmd.w == 0.0f) {
         mission.last_cmd = cmd;
+        nav_v_ramp = 0.0f;
         amr_motor_hold();
         return;
+    }
+    if (cmd.v > nav_v_ramp) {
+        nav_v_ramp += 0.85f * dt;
+        if (nav_v_ramp > cmd.v) nav_v_ramp = cmd.v;
+        cmd.v = nav_v_ramp;
+    } else {
+        nav_v_ramp = cmd.v;
     }
 
     cmd = amr_navigation_feedback_step(cmd, dth / dt, dt, &nav_yaw_trim);
@@ -423,10 +435,18 @@ static void navigation_service(bool planning)
     uint32_t now = HAL_GetTick();
     if (!started) return;
     if (planning) {
-        amr_motor_hold();
-        nav_cmd = (AmrCmd){ 0.0f, 0.0f };
-        mission.last_cmd = nav_cmd;
-        navigation_paused = true;
+        if (forward_clear() && mission.dbg_front > 0.48f &&
+            nav_cmd.v > 0.05f && amr_absf(nav_cmd.w) < 0.45f) {
+            if (nav_cmd.v > 0.26f) nav_cmd.v = 0.26f;
+            nav_cmd.w = 0.0f;
+            navigation_paused = false;
+        } else {
+            amr_motor_hold();
+            nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+            mission.last_cmd = nav_cmd;
+            nav_v_ramp = 0.0f;
+            navigation_paused = true;
+        }
     } else if ((uint32_t)(now - sampled_at) < 5u) {
         return;
     }

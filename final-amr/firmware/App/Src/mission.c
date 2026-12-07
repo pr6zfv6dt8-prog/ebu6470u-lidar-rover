@@ -94,7 +94,7 @@ static bool path_target(AmrMission *m, float *tx, float *ty)
     /* Look ahead only when the shortcut leaves adequate wall clearance. */
     uint16_t j = m->path_idx;
     while (j + 1u < m->path.count &&
-           dist_pose(m->pose.x, m->pose.y, m->path.x[j], m->path.y[j]) < 0.40f &&
+           dist_pose(m->pose.x, m->pose.y, m->path.x[j], m->path.y[j]) < 0.50f &&
            amr_map_segment_free(&m->map, m->pose.x, m->pose.y, m->path.x[j + 1u], m->path.y[j + 1u])) {
         ++j;
     }
@@ -289,7 +289,8 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
 
     float bearing = atan2f(ty - m->pose.y, tx - m->pose.x);
     float heading_error = amr_wrap_pi(bearing - m->pose.theta);
-    float target_dist = dist_pose(m->pose.x, m->pose.y, tx, ty);
+    float end_dist = dist_pose(m->pose.x, m->pose.y,
+                               m->path.x[m->path.count - 1], m->path.y[m->path.count - 1]);
 
     /* Pure pursuit with a short lookahead keeps the cut inside the planned
      * corridor; a front-sector gate stops the base before it touches a wall. */
@@ -330,24 +331,24 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     m->block_timer = 0.0f;
     m->blocking = false;
 
-    float v_des = 1.8f * target_dist + 0.08f;
+    float v_des = 1.8f * end_dist + 0.10f;
     float v_cap = AMR_V_MAX;
     float abs_err = amr_absf(heading_error);
     if (abs_err > 0.55f) {
         /* Pivot cleanly inside the corridor centreline instead of carrying
          * high forward speed diagonally into corner walls. */
         v_cap = 0.0f;
-    } else if (abs_err > 0.22f) {
-        v_cap *= 1.0f - 0.65f * ((abs_err - 0.22f) / 0.33f);
+    } else if (abs_err > 0.18f) {
+        v_cap *= 1.0f - 0.65f * ((abs_err - 0.18f) / 0.37f);
     }
     if (v_des > v_cap) {
         v_des = v_cap;
     }
-    if (front < 0.58f) {
-        v_des *= amr_clampf((front - AMR_FRONT_STOP_M) / (0.58f - AMR_FRONT_STOP_M), 0.0f, 1.0f);
+    if (front < 0.48f) {
+        v_des *= amr_clampf((front - AMR_FRONT_STOP_M) / (0.48f - AMR_FRONT_STOP_M), 0.0f, 1.0f);
     }
     cmd.v = v_des;
-    cmd.w = amr_clampf(2.2f * heading_error, -1.6f, 1.6f);
+    cmd.w = amr_clampf(2.2f * heading_error, -1.8f, 1.8f);
 
     /* Side scrape guard: keep the rover away from corridor walls and block
      * early corner-cutting turns toward a wall that is already within 20 cm. */
@@ -364,7 +365,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
                     cmd.w = 0.25f;
                 }
             }
-            float max_v = (flank < 0.20f) ? 0.14f : 0.20f;
+            float max_v = (flank < 0.20f) ? 0.14f : 0.24f;
             if (cmd.v > max_v) {
                 cmd.v = max_v;
             }
