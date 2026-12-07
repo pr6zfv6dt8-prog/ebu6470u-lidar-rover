@@ -34,7 +34,7 @@
 #define AMR_A_MAX 1.20f
 #define AMR_ALPHA_MAX 6.0f
 
-#define AMR_GOAL_TOL_M 0.120f
+#define AMR_GOAL_TOL_M 0.150f
 #define AMR_WAYPOINT_TOL_M 0.120f
 
 /* Log-odds update values (int8 fixed point, 100 = saturated). */

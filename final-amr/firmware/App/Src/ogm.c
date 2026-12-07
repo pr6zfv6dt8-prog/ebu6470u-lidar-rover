@@ -278,7 +278,7 @@ bool amr_map_segment_free(const AmrMap *map, float x0, float y0, float x1, float
     float dy = y1 - y0;
     float len = amr_hypotf(dx, dy);
     int steps = (int)(len / (AMR_MAP_RES * 0.5f)) + 1;
-    int min_cm = 22;
+    int min_cm = 26;
 
     for (int i = 0; i <= steps; ++i) {
         float t = (float)i / (float)steps;
