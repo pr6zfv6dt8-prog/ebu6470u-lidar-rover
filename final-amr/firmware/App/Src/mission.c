@@ -319,13 +319,21 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     cmd.v = v_des;
     cmd.w = amr_clampf(2.2f * heading_error, -1.6f, 1.6f);
 
-    /* Side scrape guard: in a 70 cm corridor the plan runs close to the walls,
-     * and a small localisation bias is enough to rub along one of them. Nudge
-     * the heading away and crawl until the flank opens up. */
+    /* Side scrape guard: keep the rover away from corridor walls and block
+     * early corner-cutting turns toward a wall that is already within 20 cm. */
     {
         float flank = left < right ? left : right;
-        if (flank < 0.19f && amr_absf(heading_error) < 0.60f) {
-            cmd.w = amr_clampf(cmd.w + ((left > right) ? 0.55f : -0.55f), -1.8f, 1.8f);
+        if (flank < 0.24f && amr_absf(heading_error) < 0.70f) {
+            float push = amr_clampf(5.0f * (0.24f - flank) + 0.35f, 0.35f, 0.95f);
+            bool wall_left = left < right;
+            cmd.w = amr_clampf(cmd.w + (wall_left ? -push : push), -1.8f, 1.8f);
+            if (flank < 0.20f) {
+                if (wall_left && right > left + 0.05f && cmd.w > -0.25f) {
+                    cmd.w = -0.25f;
+                } else if (!wall_left && left > right + 0.05f && cmd.w < 0.25f) {
+                    cmd.w = 0.25f;
+                }
+            }
             if (cmd.v > 0.14f) {
                 cmd.v = 0.14f;
             }

@@ -225,6 +225,21 @@ int main(void)
     check(mission.path_idx == 1 && turn_approach.v > 0.0f && fabsf(turn_approach.w) < 0.001f,
           "path following keeps the next waypoint when the corner shortcut is unexplored");
 
+    mission.pose = (AmrPose){ 1.0f, 1.0f, 0.0f };
+    mission.odom = mission.pose;
+    mission.last_odom = mission.pose;
+    mission.path.count = 1;
+    mission.path.x[0] = 1.40f;
+    mission.path.y[0] = 1.20f;
+    mission.path_idx = 0;
+    AmrClearance flank_sweep = {0};
+    amr_clearance_observe(&flank_sweep, 0.0f, 1.00f);
+    amr_clearance_observe(&flank_sweep, 1.57f, 0.15f);
+    amr_clearance_observe(&flank_sweep, -1.57f, 0.54f);
+    AmrCmd away_from_wall = amr_mission_step_with_clearance(&mission, NULL, 0, &flank_sweep, AMR_CTRL_DT);
+    check(away_from_wall.w < 0.0f && away_from_wall.v <= 0.14f,
+          "side scrape guard refuses to turn into a 15 cm left wall when right side is open");
+
     mission.pose = (AmrPose){ 3.10f, 3.15f, 1.57f };
     mission.odom = mission.pose;
     mission.last_odom = mission.pose;

@@ -23,6 +23,7 @@ int amr_plan_diag = 0;
 #define INF_G 0xFFFFu
 #define MIN_CLEAR_CM 16
 #define RELAXED_CLEAR_CM 12
+#define CENTER_CLEAR_CM 26
 #define UNKNOWN_COST 30
 
 static uint16_t g_score[NAV_N];
@@ -65,6 +66,23 @@ static bool nav_unknown(const AmrMap *map, int nx, int ny)
         return false;
     }
     return map->lo[fy * AMR_MAP_W + fx] > -6;
+}
+
+static int nav_clearance_penalty(const AmrMap *map, int nx, int ny)
+{
+    int fx;
+    int fy;
+    float cx;
+    float cy;
+    int clr;
+
+    nav_center(nx, ny, &cx, &cy);
+    map_cell_of(cx, cy, &fx, &fy);
+    if (!amr_map_inside(fx, fy)) {
+        return 0;
+    }
+    clr = map->dist[fy * AMR_MAP_W + fx];
+    return (clr < CENTER_CLEAR_CM) ? (CENTER_CLEAR_CM - clr) * 2 : 0;
 }
 
 static bool coarse_cell(const AmrMap *map, int nx, int ny, bool allow_unknown)
@@ -242,6 +260,8 @@ static bool search(const AmrMap *map, int start, int target, bool stop_at_target
             }
             if (nav_unknown(map, ax, ay)) {
                 extra = UNKNOWN_COST;
+            } else {
+                extra = nav_clearance_penalty(map, ax, ay);
             }
             ng = (int)g_score[cur] + cost[k] + extra;
             if (ng < (int)g_score[ai]) {
