@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "astar.h"
+#include "amr_board.h"
 #include "dwa.h"
 #include "icp.h"
 #include "mission.h"
@@ -93,6 +94,32 @@ int main(void)
     AmrPose pose = { 0.30f, 0.30f, 0.0f };
     AmrDwaResult dwa = amr_dwa_compute(&map, &pose, 0.0f, 0.0f, 1.0f, 0.30f);
     check(dwa.valid && dwa.cmd.v > 0.0f, "DWA produces forward motion in free space");
+
+    AmrCmd straight = { AMR_V_MAX, 0.0f };
+    AmrCmd compensated = amr_navigation_feedback(straight, 0.50f, AMR_CTRL_DT);
+    check(compensated.v == straight.v && compensated.w < 0.0f,
+          "measured leftward yaw creates a rightward correction on a straight route");
+    AmrCmd turn = { 0.0f, -0.60f };
+    compensated = amr_navigation_feedback(turn, -1.0f, AMR_CTRL_DT);
+    check(compensated.w > turn.w && compensated.w < 0.0f,
+          "yaw feedback reduces a turn that is faster than requested");
+    compensated = amr_navigation_feedback((AmrCmd){0.0f, 0.0f}, 1.0f, AMR_CTRL_DT);
+    check(compensated.v == 0.0f && compensated.w == 0.0f,
+          "yaw feedback preserves a stop even while the wheels are settling");
+    compensated = amr_navigation_feedback(straight, 5.0f, 0.50f);
+    check(fabsf(compensated.w - AMR_BENCH_TRIM_RATE * straight.v) < 0.001f,
+          "a delayed control interval excludes stale yaw-rate feedback");
+
+    float biased_heading = 0.0f;
+    float measured_yaw = 0.0f;
+    for (int tick = 0; tick < 150; ++tick) {
+        AmrCmd requested = { AMR_V_MAX, -AMR_BENCH_HEADING_GAIN * biased_heading };
+        AmrCmd corrected = amr_navigation_feedback(requested, measured_yaw, AMR_CTRL_DT);
+        measured_yaw = corrected.w + 0.30f;
+        biased_heading += measured_yaw * AMR_CTRL_DT;
+    }
+    check(fabsf(biased_heading) < 0.07f,
+          "heading feedback contains a persistent leftward yaw bias in a simple drive model");
 
     amr_map_reset(&map);
     mark_free_box(&map, 0.20f, 0.68f, 0.20f, 0.49f);

@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "amr_types.h"
 
 /* Bench-confirmed wiring, see block4-rtos-navigation/wiring.md. */
 #define AMR_LEFT_COUNTS_PER_M 6186.0f
@@ -24,6 +25,18 @@
 #define AMR_BENCH_TURN_BIAS 0.10f
 #define AMR_BENCH_TURN_RATE_GAIN 6.0f
 #define AMR_BENCH_TURN_TOL 0.0175f
+
+/* Navigation uses the measured yaw rate to correct unequal loaded wheel speeds.
+ * Preserve zero commands so arrival, planning pauses and safety gates hold still. */
+static inline AmrCmd amr_navigation_feedback(AmrCmd cmd, float measured_w, float dt)
+{
+    if (cmd.v != 0.0f || cmd.w != 0.0f) {
+        float correction = AMR_BENCH_TRIM_RATE * cmd.v;
+        if (dt <= 0.080f) correction += 0.5f * (cmd.w - measured_w);
+        cmd.w = amr_clampf(cmd.w + correction, -1.0f, 1.0f);
+    }
+    return cmd;
+}
 
 void amr_vcp_init(void);
 void amr_vcp_write(const char *text);

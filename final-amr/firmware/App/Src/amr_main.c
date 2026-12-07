@@ -414,6 +414,8 @@ static void control_step(float dt)
         mission.last_cmd.v = 0.0f;
     }
 
+    cmd = amr_navigation_feedback(cmd, dth / dt, dt);
+    mission.last_cmd = cmd;
     left = cmd.v - cmd.w * AMR_WHEEL_BASE_M * 0.5f;
     right = cmd.v + cmd.w * AMR_WHEEL_BASE_M * 0.5f;
     cap = AMR_MAX_WHEEL_MPS * amr_knob_scale();
@@ -719,9 +721,9 @@ static void bench_view(void)
     }
     amr_vcp_printf("VIEW n=%d front=%.2f left=%.2f right=%.2f near=%.2f@%.0f\r\n",
                    count, front, left, right, nearest, near_deg);
-    amr_vcp_printf("VIEW2 %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f\r\n",
-                   sect[0], sect[1], sect[2], sect[3], sect[4], sect[5],
-                   sect[6], sect[7], sect[8], sect[9], sect[10], sect[11]);
+    amr_vcp_write("VIEW2");
+    for (s = 0; s < 12; ++s) amr_vcp_printf(" %.2f", sect[s]);
+    amr_vcp_write("\r\n");
     amr_vcp_printf("FWD clear=%u below_min=%lu\r\n",
                    (unsigned)(recent_sweep(HAL_GetTick()) && forward_clear()),
                    (unsigned long)front_below_min_count);

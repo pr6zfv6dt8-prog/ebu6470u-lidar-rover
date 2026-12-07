@@ -367,8 +367,8 @@ bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
         visited[start >> 3] |= (uint8_t)(1u << (start & 7));
 
         int count = 0;
-        float sum_x = 0.0f;
-        float sum_y = 0.0f;
+        int sum_x = 0;
+        int sum_y = 0;
 
         while (head < tail && tail < FRONTIER_QUEUE) {
             amr_service_work(false);
@@ -376,8 +376,8 @@ bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
             int cx = idx % AMR_MAP_W;
             int cy = idx / AMR_MAP_W;
             ++count;
-            sum_x += AMR_MAP_OX + ((float)cx + 0.5f) * AMR_MAP_RES;
-            sum_y += AMR_MAP_OY + ((float)cy + 0.5f) * AMR_MAP_RES;
+            sum_x += cx;
+            sum_y += cy;
 
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
@@ -404,9 +404,8 @@ bool amr_map_frontier_filtered(const AmrMap *map, float from_x, float from_y,
         if (count < 3) {
             continue;
         }
-        float inverse_count = 1.0f / (float)count;
-        float cx_w = sum_x * inverse_count;
-        float cy_w = sum_y * inverse_count;
+        float cx_w = AMR_MAP_OX + ((float)sum_x / (float)count + 0.5f) * AMR_MAP_RES;
+        float cy_w = AMR_MAP_OY + ((float)sum_y / (float)count + 0.5f) * AMR_MAP_RES;
 
         /* The centroid of a curved frontier often lands on a wall or on an
          * unseen cell, which no planner can target. Snap it to the member

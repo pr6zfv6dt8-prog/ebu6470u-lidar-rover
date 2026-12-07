@@ -297,7 +297,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     m->blocking = false;
 
     float v_des = 1.6f * target_dist + 0.05f;
-    float v_cap = 0.50f;
+    float v_cap = AMR_V_MAX;
     if (amr_absf(heading_error) > 0.55f) {
         /* Turn on the spot while the bearing is far off; creeping round a wide
          * arc is what puts the bumper into the corridor walls. */

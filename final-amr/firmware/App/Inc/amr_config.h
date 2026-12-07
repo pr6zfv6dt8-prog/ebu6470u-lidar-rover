@@ -25,7 +25,7 @@
 #define AMR_CTRL_DT 0.020f
 #define AMR_REPLAN_PERIOD 2.50f
 
-#define AMR_V_MAX 0.50f
+#define AMR_V_MAX 0.25f
 #define AMR_V_MIN (-0.15f)
 #define AMR_W_MAX 2.40f
 #define AMR_A_MAX 1.20f
