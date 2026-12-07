@@ -39,11 +39,11 @@ static inline AmrCmd amr_navigation_feedback_step(AmrCmd cmd, float measured_w, 
         if (dt <= 0.080f) correction += 0.5f * w_err;
         raw = cmd.w + correction;
         if (yaw_trim && dt <= 0.080f) {
-            if ((w_err > 0.0f && raw < 1.0f) || (w_err < 0.0f && raw > -1.0f)) {
+            if ((w_err > 0.0f && raw < 1.5f) || (w_err < 0.0f && raw > -1.5f)) {
                 *yaw_trim = amr_clampf(trim + 2.5f * w_err * dt, -0.60f, 0.60f);
             }
         }
-        cmd.w = amr_clampf(raw, -1.0f, 1.0f);
+        cmd.w = amr_clampf(raw, -1.5f, 1.5f);
     }
     return cmd;
 }

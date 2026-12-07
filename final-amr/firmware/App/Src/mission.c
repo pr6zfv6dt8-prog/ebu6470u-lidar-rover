@@ -326,12 +326,15 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     m->block_timer = 0.0f;
     m->blocking = false;
 
-    float v_des = 1.6f * target_dist + 0.05f;
+    float v_des = 1.8f * target_dist + 0.08f;
     float v_cap = AMR_V_MAX;
-    if (amr_absf(heading_error) > 0.55f) {
-        /* Turn on the spot while the bearing is far off; creeping round a wide
-         * arc is what puts the bumper into the corridor walls. */
+    float abs_err = amr_absf(heading_error);
+    if (abs_err > 0.85f) {
+        /* Turn on the spot while the bearing is far off; taper smoothly on
+         * moderate bends so corners stay fast without scrubbing walls. */
         v_cap = 0.0f;
+    } else if (abs_err > 0.28f) {
+        v_cap *= 1.0f - 0.65f * ((abs_err - 0.28f) / 0.57f);
     }
     if (v_des > v_cap) {
         v_des = v_cap;
@@ -357,8 +360,9 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
                     cmd.w = 0.25f;
                 }
             }
-            if (cmd.v > 0.14f) {
-                cmd.v = 0.14f;
+            float max_v = (flank < 0.20f) ? 0.14f : 0.22f;
+            if (cmd.v > max_v) {
+                cmd.v = max_v;
             }
         }
     }
