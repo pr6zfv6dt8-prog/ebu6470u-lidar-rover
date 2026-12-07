@@ -2,7 +2,7 @@
 
 #include "stm32f4xx.h"
 
-#include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 
 #define BT_BAUD 9600u
@@ -137,15 +137,45 @@ void amr_bt_write(const char *text)
 void amr_bt_set_mirror(bool on) { mirror_on = on; }
 bool amr_bt_mirror(void) { return mirror_on; }
 
+static bool parse_float(const char *s, float *out, const char **endp)
+{
+    bool neg = false;
+    bool any = false;
+    float val = 0.0f;
+    float scale = 0.1f;
+
+    while (*s == ' ' || *s == ',') ++s;
+    if (*s == '-') {
+        neg = true;
+        ++s;
+    } else if (*s == '+') {
+        ++s;
+    }
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10.0f + (float)(*s++ - '0');
+        any = true;
+    }
+    if (*s == '.') {
+        ++s;
+        while (*s >= '0' && *s <= '9') {
+            val += (float)(*s++ - '0') * scale;
+            scale *= 0.1f;
+            any = true;
+        }
+    }
+    if (!any) return false;
+    *out = neg ? -val : val;
+    if (endp) *endp = s;
+    return true;
+}
+
 static bool parse_pair(const char *text, float *x, float *y)
 {
-    char *end = NULL;
-    float vx = strtof(text, &end);
+    const char *end = NULL;
+    float vx;
     float vy;
-    if (end == text) return false;
-    while (*end == ' ' || *end == ',') ++end;
-    vy = strtof(end, &end);
-    if (end == text) return false;
+    if (!parse_float(text, &vx, &end)) return false;
+    if (!parse_float(end, &vy, NULL)) return false;
     *x = vx;
     *y = vy;
     return true;
@@ -166,23 +196,20 @@ static void handle_line(const char *text)
     } else if ((text[0] == 'E' || text[0] == 'e') && parse_pair(text + 1, &pending_x, &pending_y)) {
         pending = AMR_BT_SET_GOAL;
     } else if (text[0] == 'F' || text[0] == 'f') {
-        char *end = NULL;
-        float v = strtof(text + 1, &end);
-        if (end != text + 1) {
+        float v;
+        if (parse_float(text + 1, &v, NULL)) {
             pending_x = v;
             pending = AMR_BT_FORWARD;
         }
     } else if (text[0] == 'T' || text[0] == 't') {
-        char *end = NULL;
-        float v = strtof(text + 1, &end);
-        if (end != text + 1) {
+        float v;
+        if (parse_float(text + 1, &v, NULL)) {
             pending_x = v;
             pending = AMR_BT_TURN;
         }
     } else if ((text[0] == 'A' || text[0] == 'a') && (text[1] == 'L' || text[1] == 'l' || text[1] == 'R' || text[1] == 'r')) {
-        char *end = NULL;
-        float v = strtof(text + 2, &end);
-        if (end != text + 2) {
+        float v;
+        if (parse_float(text + 2, &v, NULL)) {
             pending_x = v;
             pending_y = (text[1] == 'L' || text[1] == 'l') ? 90.0f : -90.0f;
             pending = AMR_BT_COURSE;
@@ -209,9 +236,8 @@ static void handle_line(const char *text)
         } else if (c == 'G' || c == 'g') {
             pending = AMR_BT_QRUN;
         } else if (c == 'F' || c == 'f' || c == 'L' || c == 'l' || c == 'R' || c == 'r') {
-            char *end = NULL;
-            float v = strtof(text + 2, &end);
-            if (end == text + 2) v = (c == 'F' || c == 'f') ? 0.70f : 90.0f;
+            float v;
+            if (!parse_float(text + 2, &v, NULL)) v = (c == 'F' || c == 'f') ? 0.70f : 90.0f;
             pending_x = v;
             pending_y = (c == 'F' || c == 'f') ? 0.0f : ((c == 'L' || c == 'l') ? 1.0f : 2.0f);
             pending = AMR_BT_QPUSH;

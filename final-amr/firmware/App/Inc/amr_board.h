@@ -35,15 +35,16 @@ static inline AmrCmd amr_navigation_feedback_step(AmrCmd cmd, float measured_w, 
         float trim = yaw_trim ? *yaw_trim : 0.0f;
         float w_err = cmd.w - measured_w;
         float correction = AMR_BENCH_TRIM_RATE * cmd.v + trim;
+        float w_lim = (amr_absf(cmd.v) > 0.05f) ? 1.0f : 1.6f;
         float raw;
         if (dt <= 0.080f) correction += 0.5f * w_err;
         raw = cmd.w + correction;
         if (yaw_trim && dt <= 0.080f) {
-            if ((w_err > 0.0f && raw < 1.5f) || (w_err < 0.0f && raw > -1.5f)) {
+            if ((w_err > 0.0f && raw < w_lim) || (w_err < 0.0f && raw > -w_lim)) {
                 *yaw_trim = amr_clampf(trim + 2.5f * w_err * dt, -0.60f, 0.60f);
             }
         }
-        cmd.w = amr_clampf(raw, -1.5f, 1.5f);
+        cmd.w = amr_clampf(raw, -w_lim, w_lim);
     }
     return cmd;
 }

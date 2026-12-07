@@ -308,6 +308,22 @@ int main(void)
     check(mission.replans == replans_before && mission.path.count > 0,
           "clear path reaching the goal skips needless periodic replanning");
 
+    AmrCmd fast_pivot = amr_navigation_feedback_step((AmrCmd){0.0f, 1.5f}, 0.0f, 0.010f, NULL);
+    AmrCmd capped_drive = amr_navigation_feedback_step((AmrCmd){AMR_V_MAX, 1.5f}, 0.0f, 0.010f, NULL);
+    check(fast_pivot.w > 1.4f && fabsf(capped_drive.w) <= 1.001f,
+          "yaw feedback permits fast in-place pivots while capping steering during forward drive");
+
+    mission.pose = (AmrPose){ 1.0f, 1.0f, 0.0f };
+    mission.odom = mission.pose;
+    mission.last_odom = mission.pose;
+    mission.path.count = 1;
+    mission.path.x[0] = 1.40f;
+    mission.path.y[0] = 1.40f;
+    mission.path_idx = 0;
+    AmrCmd sharp_turn = amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(sharp_turn.v == 0.0f && sharp_turn.w > 0.0f,
+          "sharp corner heading error stops forward motion to pivot in place");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

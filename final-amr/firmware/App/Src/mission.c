@@ -120,11 +120,11 @@ void amr_clearance_observe(AmrClearance *clearance, float angle_rad, float range
     if (sector >= AMR_CLEARANCE_SECTORS) sector = 0;
     remember_range(&clearance->sectors[sector], range);
 
-    if (amr_absf(angle) < 0.35f) {
+    if (amr_absf(angle) < 0.42f) {
         remember_range(&clearance->front, range);
-    } else if (angle > 0.40f && angle < 1.75f) {
+    } else if (angle > 0.42f && angle < 1.75f) {
         remember_range(&clearance->left, range);
-    } else if (angle < -0.40f && angle > -1.75f) {
+    } else if (angle < -0.42f && angle > -1.75f) {
         remember_range(&clearance->right, range);
     }
 }
@@ -230,9 +230,13 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     float target_x = (m->state == AMR_STATE_RETURN) ? m->start.x : m->goal.x;
     float target_y = (m->state == AMR_STATE_RETURN) ? m->start.y : m->goal.y;
     bool periodic_replan = (m->replan_timer >= AMR_REPLAN_PERIOD);
-    if (periodic_replan && path_reaches_target_clear(m, target_x, target_y)) {
-        m->replan_timer = 0.0f;
-        periodic_replan = false;
+    if (periodic_replan) {
+        if (path_reaches_target_clear(m, target_x, target_y)) {
+            m->replan_timer = 0.0f;
+            periodic_replan = false;
+        } else if (m->path.count > 0 && amr_absf(m->last_cmd.v) < 0.05f && front > AMR_FRONT_STOP_M) {
+            periodic_replan = false;
+        }
     }
     bool need_plan = ((m->path.count == 0) || m->replan_now || periodic_replan) &&
                      (m->map_updates >= 10u);
@@ -329,18 +333,18 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     float v_des = 1.8f * target_dist + 0.08f;
     float v_cap = AMR_V_MAX;
     float abs_err = amr_absf(heading_error);
-    if (abs_err > 0.85f) {
-        /* Turn on the spot while the bearing is far off; taper smoothly on
-         * moderate bends so corners stay fast without scrubbing walls. */
+    if (abs_err > 0.55f) {
+        /* Pivot cleanly inside the corridor centreline instead of carrying
+         * high forward speed diagonally into corner walls. */
         v_cap = 0.0f;
-    } else if (abs_err > 0.28f) {
-        v_cap *= 1.0f - 0.65f * ((abs_err - 0.28f) / 0.57f);
+    } else if (abs_err > 0.22f) {
+        v_cap *= 1.0f - 0.65f * ((abs_err - 0.22f) / 0.33f);
     }
     if (v_des > v_cap) {
         v_des = v_cap;
     }
-    if (front < 0.40f) {
-        v_des *= amr_clampf((front - AMR_FRONT_STOP_M) / (0.40f - AMR_FRONT_STOP_M), 0.0f, 1.0f);
+    if (front < 0.58f) {
+        v_des *= amr_clampf((front - AMR_FRONT_STOP_M) / (0.58f - AMR_FRONT_STOP_M), 0.0f, 1.0f);
     }
     cmd.v = v_des;
     cmd.w = amr_clampf(2.2f * heading_error, -1.6f, 1.6f);
@@ -360,7 +364,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
                     cmd.w = 0.25f;
                 }
             }
-            float max_v = (flank < 0.20f) ? 0.14f : 0.22f;
+            float max_v = (flank < 0.20f) ? 0.14f : 0.20f;
             if (cmd.v > max_v) {
                 cmd.v = max_v;
             }
