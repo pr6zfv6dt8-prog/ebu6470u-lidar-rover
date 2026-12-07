@@ -1,0 +1,8 @@
+web/node_modules/
+web/tsconfig.tsbuildinfo
+sim_bridge/*.exe
+sim_bridge/sim_stream
+server/__pycache__/
+*.pyc
+sessions/*.jsonl
+!sessions/showcase_diagonal_roundtrip_5x5.jsonl

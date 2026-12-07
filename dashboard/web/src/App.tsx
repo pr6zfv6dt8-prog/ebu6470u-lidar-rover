@@ -1,0 +1,273 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Activity,
+  Box,
+  Cpu,
+  History,
+  Layers,
+  OctagonAlert,
+  Pause,
+  Play,
+  Plug,
+  Radio,
+  RefreshCw,
+} from 'lucide-react';
+import { DataSourceMode, roverStore, useRoverUi } from './store/roverStore';
+import { LidarArena2D } from './components/LidarArena2D';
+import { RadarPpiScope } from './components/RadarPpiScope';
+import { ControlSidebar } from './components/ControlSidebar';
+import { EngineeringDrawer } from './components/EngineeringDrawer';
+
+export const App: React.FC = () => {
+  const ui = useRoverUi();
+  const [portInput, setPortInput] = useState('COM7');
+  const [baudInput, setBaudInput] = useState(9600);
+  const [threeDToast, setThreeDToast] = useState(false);
+
+  useEffect(() => {
+    roverStore.connect();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        roverStore.send({ action: 'emergency_stop', reason: '按下空格键触发全局急停 (X)' });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const switchMode = (mode: DataSourceMode) => {
+    roverStore.clearTrailAndHits();
+    roverStore.updateUi({ guardAlert: null });
+    roverStore.send({ action: 'set_mode', mode });
+  };
+
+  const toggleSerial = () => {
+    if (ui.serialConnected) {
+      roverStore.send({ action: 'disconnect_serial' });
+    } else {
+      roverStore.send({ action: 'connect_serial', port: portInput, baud: baudInput });
+    }
+  };
+
+  const frame = ui.latestFrame;
+  const stateLabel =
+    frame?.state === 'DONE'
+      ? '已到站 DONE'
+      : frame?.state === 'FAULT'
+        ? '故障 FAULT'
+        : frame?.run === 1
+          ? `自主导航中 · ${frame.state}`
+          : '待命 IDLE';
+
+  return (
+    <div className="w-screen h-screen flex flex-col bg-[#060a12] text-slate-100">
+      {/* Top Command Header */}
+      <header className="h-14 px-4 bg-slate-950/90 border-b border-slate-800/80 flex items-center justify-between shrink-0 gap-3">
+        {/* Brand & Status */}
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
+            <Radio className="w-5 h-5 text-slate-950" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="font-bold text-sm tracking-wide text-slate-100">
+                EBU6470U · 全嵌入式激光雷达迷宫小车
+              </h1>
+              <span
+                className={`text-[10px] px-2 py-0.5 rounded-full font-mono border ${
+                  frame?.state === 'DONE'
+                    ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                    : frame?.run === 1
+                      ? 'bg-cyan-500/20 border-cyan-400/40 text-cyan-200'
+                      : 'bg-slate-800 border-slate-700 text-slate-300'
+                }`}
+              >
+                {stateLabel}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400 flex items-center gap-2">
+              <span>STM32F446RE 片上 OGM + A* 自主探索</span>
+              <span>·</span>
+              <span className={ui.wsConnected ? 'text-emerald-400' : 'text-rose-400'}>
+                {ui.wsConnected ? '本地引擎已连接' : '正在连接本地引擎...'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Mode Switcher Pill (Live / C-Sim / Replay) */}
+        <div className="flex items-center gap-1 bg-slate-900/90 border border-slate-800 p-1 rounded-xl">
+          {(
+            [
+              ['live', '实车无线 Live', Activity, 'text-emerald-300 bg-emerald-500/20 border-emerald-500/40'],
+              ['sim', 'C 仿真 50Hz', Cpu, 'text-cyan-300 bg-cyan-500/20 border-cyan-500/40'],
+              ['replay', '实测回放 Replay', History, 'text-indigo-300 bg-indigo-500/20 border-indigo-500/40'],
+            ] as const
+          ).map(([m, label, Icon, activeCls]) => (
+            <button
+              key={m}
+              onClick={() => switchMode(m)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer border ${
+                ui.mode === m ? activeCls : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+
+        {/* Dynamic Context Controls (Serial Picker in Live / Timeline in Replay / 2D-3D Seam) */}
+        <div className="flex items-center gap-2.5">
+          {ui.mode === 'live' && (
+            <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-1 text-xs">
+              <Plug className={`w-3.5 h-3.5 ${ui.serialConnected ? 'text-emerald-400' : 'text-slate-400'}`} />
+              <input
+                value={portInput}
+                onChange={(e) => setPortInput(e.target.value)}
+                list="com-ports-list"
+                className="w-16 bg-transparent font-mono text-slate-200 focus:outline-none"
+                placeholder="COM7"
+              />
+              <datalist id="com-ports-list">
+                {ui.ports.map((p) => (
+                  <option key={p.port} value={p.port}>
+                    {p.desc}
+                  </option>
+                ))}
+              </datalist>
+              <select
+                value={baudInput}
+                onChange={(e) => setBaudInput(Number(e.target.value))}
+                className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-slate-300"
+              >
+                <option value={9600}>9600 蓝牙</option>
+                <option value={115200}>115200 USB</option>
+              </select>
+              <button
+                onClick={toggleSerial}
+                className={`px-2.5 py-0.5 rounded-lg font-semibold cursor-pointer transition ${
+                  ui.serialConnected
+                    ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                    : 'bg-emerald-500 text-slate-950'
+                }`}
+              >
+                {ui.serialConnected ? '断开' : '连接'}
+              </button>
+              <button
+                onClick={() => roverStore.send({ action: 'list_ports' })}
+                title="刷新串口列表"
+                className="p-1 text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* 2D / 3D Dimension Switcher (3D architecture seam reserved) */}
+          <div className="relative flex items-center bg-slate-900 border border-slate-800 rounded-xl p-0.5 text-xs">
+            <button className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 text-cyan-300 font-semibold">
+              <Layers className="w-3.5 h-3.5" /> 2D 沙盘
+            </button>
+            <button
+              onClick={() => {
+                setThreeDToast(true);
+                setTimeout(() => setThreeDToast(false), 2600);
+              }}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-slate-500 hover:text-slate-300 cursor-pointer"
+              title="数据总线已预留 3D 世界坐标与点云接口，下一阶段接入 Three.js"
+            >
+              <Box className="w-3.5 h-3.5" /> 3D
+            </button>
+            {threeDToast && (
+              <div className="absolute top-10 right-0 w-56 bg-slate-900 border border-cyan-500/40 text-cyan-200 text-[11px] rounded-xl px-3 py-2 shadow-2xl z-50">
+                已预留 3D 共享世界坐标与激光点云接口，可在下一阶段无缝挂载 Three.js 视图。
+              </div>
+            )}
+          </div>
+
+          {/* Global Emergency Stop Button (X / Space) */}
+          <button
+            onClick={() => roverStore.send({ action: 'emergency_stop', reason: '点击顶部急停按钮 (X)' })}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-bold text-xs shadow-lg shadow-rose-600/30 transition cursor-pointer"
+          >
+            <OctagonAlert className="w-4 h-4" />
+            <span>急停 X (空格)</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Guardrail Trigger Banner */}
+      {ui.guardAlert && (
+        <div className="alert-glow bg-rose-950/90 border-b border-rose-500/60 px-4 py-1.5 flex items-center justify-between text-xs text-rose-200 shrink-0">
+          <span>
+            <strong>[{ui.guardAlert.ts}]</strong> {ui.guardAlert.reason}
+          </span>
+          <button
+            onClick={() => roverStore.updateUi({ guardAlert: null })}
+            className="text-rose-300 hover:text-white underline cursor-pointer"
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
+      {/* Replay Timeline Scrub Bar */}
+      {ui.mode === 'replay' && (
+        <div className="bg-indigo-950/40 border-b border-indigo-500/30 px-4 py-1.5 flex items-center gap-3 text-xs shrink-0">
+          <button
+            onClick={() =>
+              roverStore.send({ action: 'replay_play', playing: !ui.replay.playing, speed: 1.0 })
+            }
+            className="flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white font-semibold cursor-pointer"
+          >
+            {ui.replay.playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+            <span>{ui.replay.playing ? '暂停' : '播放回放'}</span>
+          </button>
+
+          <select
+            value={ui.replay.name}
+            onChange={(e) => roverStore.send({ action: 'replay_load', name: e.target.value })}
+            className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-200 max-w-[260px]"
+          >
+            {ui.sessions.map((s) => (
+              <option key={s.name} value={s.name}>
+                {s.name} ({s.size_kb} KB)
+              </option>
+            ))}
+          </select>
+
+          <input
+            type="range"
+            min={0}
+            max={Math.max(1, ui.replay.total - 1)}
+            value={ui.replay.index}
+            onChange={(e) => roverStore.send({ action: 'replay_seek', index: Number(e.target.value) })}
+            className="flex-1 accent-indigo-400 cursor-pointer"
+          />
+          <span className="font-mono text-[11px] text-indigo-200 w-24 text-right">
+            {ui.replay.index} / {ui.replay.total}
+          </span>
+        </div>
+      )}
+
+      {/* Main Showcase Stage + Right Control Sidebar */}
+      <div className="flex-1 flex min-h-0">
+        <main className="flex-1 relative min-w-0">
+          <LidarArena2D />
+          <RadarPpiScope />
+        </main>
+        <ControlSidebar />
+      </div>
+
+      {/* Collapsible Engineering & Acceptance Drawer */}
+      <EngineeringDrawer />
+    </div>
+  );
+};
+
+export default App;

@@ -1,0 +1,1195 @@
+"""
+EBU6470U LiDAR Rover Showcase & Engineering Console Backend.
+
+Provides a unified WebSocket & REST hub for:
+1. Live Rover over Bluetooth (COM7 @ 9600) or USB VCP (COM6 @ 115200):
+   - Full parser for `AMR ...`, `L <72 hex>` (36-beam live LiDAR), `VIEW`/`VIEW2`,
+     `MB 48 ...` (Bluetooth 10 cm wall map), `MAP 96 96 ...` (USB 5 cm OGM), and `BT:` ACKs.
+   - Echo-verified command state machine (`S x y` -> wait `BT: START` -> `E x y` -> wait `BT: GOAL` -> `G`).
+   - Configurable Auto-Stop safety guardrail (timeout, minimum front clearance, fault bits, optional straight-line yaw limit).
+2. C-Sim 50 Hz Real-Time Simulator (`sim_stream.exe` linked with real firmware C stack):
+   - Streams 50 Hz 360-deg 72-beam LiDAR rays, dynamic occupancy grid growth, A* paths,
+     interactive wall toggling, and reference trajectory generation.
+3. Session Recording, Timeline Replay, and L0-L5 Acceptance Snapshot Export.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:  # pragma: no cover
+    serial = None
+    list_ports = None
+
+DASHBOARD_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = DASHBOARD_DIR.parent
+SIM_DIR = DASHBOARD_DIR / "sim_bridge"
+SIM_SRC = SIM_DIR / "sim_stream.c"
+SIM_EXE = SIM_DIR / ("sim_stream.exe" if os.name == "nt" else "sim_stream")
+SESSIONS_DIR = DASHBOARD_DIR / "sessions"
+REPORTS_DIR = DASHBOARD_DIR / "reports"
+WEB_DIST_DIR = DASHBOARD_DIR / "web" / "dist"
+
+SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+
+MAP_W = 96
+MAP_H = 96
+MAP_OX = -0.65
+MAP_OY = -0.65
+MAP_RES = 0.05
+HEX_ROW_RE = re.compile(r"^([0-9a-f]{2}) (.+)$")
+
+
+def rc_to_xy(row: int, col: int) -> tuple[float, float]:
+    """Physical maze cell (row 0..4 north->south, col 0..4 west->east) to world metres."""
+    c = max(0, min(4, int(col)))
+    r = max(0, min(4, int(row)))
+    return round((c + 0.5) * 0.70, 2), round((4 - r + 0.5) * 0.70, 2)
+
+
+def encode_grid_rle(grid: List[str]) -> str:
+    if not grid:
+        return "9216U"
+    out: List[str] = []
+    prev = grid[0]
+    run = 1
+    for ch in grid[1:]:
+        if ch == prev and run < 900:
+            run += 1
+        else:
+            out.append(f"{run}{prev}" if run > 1 else prev)
+            prev = ch
+            run = 1
+    out.append(f"{run}{prev}" if run > 1 else prev)
+    return "".join(out)
+
+
+def ensure_sim_binary() -> Path:
+    """Compile sim_stream if missing or older than its C sources."""
+    watched = [
+        SIM_SRC,
+        REPO_ROOT / "final-amr/firmware/App/Src/mission.c",
+        REPO_ROOT / "final-amr/firmware/App/Src/astar.c",
+        REPO_ROOT / "final-amr/firmware/App/Src/ogm.c",
+    ]
+    need_build = not SIM_EXE.exists()
+    if not need_build:
+        exe_mtime = SIM_EXE.stat().st_mtime
+        need_build = any(p.exists() and p.stat().st_mtime > exe_mtime for p in watched)
+    if need_build:
+        rel_exe = os.path.relpath(SIM_EXE, REPO_ROOT)
+        rel_src = os.path.relpath(SIM_SRC, REPO_ROOT)
+        cmd = [
+            "gcc",
+            "-O2",
+            "-Ifinal-amr/firmware/App/Inc",
+            "-Ifinal-amr/host/sim",
+            rel_src,
+            "final-amr/host/sim/sim.c",
+            "final-amr/firmware/App/Src/mission.c",
+            "final-amr/firmware/App/Src/astar.c",
+            "final-amr/firmware/App/Src/ogm.c",
+            "final-amr/firmware/App/Src/icp.c",
+            "final-amr/firmware/App/Src/dwa.c",
+            "-lm",
+            "-o",
+            rel_exe,
+        ]
+        try:
+            subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
+        except subprocess.CalledProcessError:
+            if not SIM_EXE.exists():
+                raise
+    return SIM_EXE
+
+
+def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
+    if not line.startswith("AMR "):
+        return None
+    kv: Dict[str, str] = {}
+    for tok in line.split()[1:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = v
+    if "pose" not in kv:
+        return None
+    try:
+        px, py, pth = (float(v) for v in kv["pose"].split(","))
+        cv, cw = (float(v) for v in kv.get("cmd", "0,0").split(","))
+        wd_l, wd_r = (float(v) for v in kv.get("wd", "0,0").split(","))
+        imu_parts = kv.get("imu", "0/0").split("/")
+        lid_parts = kv.get("lid", "0/0/0").split("/")
+        fs_val = int(kv.get("fs", "0x00"), 16)
+    except ValueError:
+        return None
+
+    return {
+        "state": kv.get("st", "IDLE"),
+        "run": int(kv.get("run", "0")),
+        "pose": [px, py, pth],
+        "icp": int(kv.get("icp", "0")),
+        "map_occ": int(kv.get("map", "0")),
+        "path_len": int(kv.get("path", "0")),
+        "no_path_s": float(kv.get("np", "0")),
+        "diag": int(kv.get("diag", "0")),
+        "front": float(kv.get("front", "3.9")),
+        "left": float(kv.get("left", "3.9")),
+        "right": float(kv.get("right", "3.9")),
+        "glo": int(kv.get("glo", "0")),
+        "gd": int(kv.get("gd", "0")),
+        "scan_pts": int(kv.get("scan", "0")),
+        "cmd": [cv, cw],
+        "imu_samples": int(imu_parts[0]) if len(imu_parts) > 0 else 0,
+        "imu_errors": int(imu_parts[1]) if len(imu_parts) > 1 else 0,
+        "gz": float(kv.get("gz", "0")),
+        "gpk": float(kv.get("gpk", "0")),
+        "imu_bad": int(kv.get("bad", "0")),
+        "lid_bytes": int(lid_parts[0]) if len(lid_parts) > 0 else 0,
+        "lid_scans": int(lid_parts[1]) if len(lid_parts) > 1 else 0,
+        "lid_bad": int(lid_parts[2]) if len(lid_parts) > 2 else 0,
+        "gaps": int(kv.get("gaps", "0")),
+        "fs": fs_val,
+        "fs_hex": f"0x{fs_val:02x}",
+        "estop": int(kv.get("es", "0")),
+        "hz": int(kv.get("hz", "0")),
+        "iz_ms": int(kv.get("iz", "0")),
+        "oz_ms": int(kv.get("oz", "0")),
+        "wd_delta": [wd_l, wd_r],
+        "rst": kv.get("rst", "?"),
+    }
+
+
+def parse_l_frame(line: str) -> Optional[List[float]]:
+    """Parse 36-beam compressed live LiDAR frame: `L <72 hex chars>`."""
+    if not line.startswith("L "):
+        return None
+    payload = line[2:].strip()
+    if len(payload) != 72:
+        return None
+    rays: List[float] = []
+    try:
+        for i in range(0, 72, 2):
+            val = int(payload[i : i + 2], 16)
+            if val >= 255:
+                rays.append(3.95)
+            else:
+                rays.append(round((val / 254.0) * 3.95, 3))
+    except ValueError:
+        return None
+    return rays
+
+
+class RoverHub:
+    def __init__(self) -> None:
+        self.clients: Set[WebSocket] = set()
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.mode: str = "sim"  # 'sim' | 'live' | 'replay'
+
+        # Mission & Coordinate state
+        self.start_xy: List[float] = [0.35, 0.35]
+        self.goal_xy: List[float] = [3.15, 3.15]
+        self.start_set_since_connect: bool = False
+
+        # Auto-stop safety guardrail
+        self.guard: Dict[str, Any] = {
+            "enabled": True,
+            "timeout_s": 45.0,
+            "min_front_m": 0.14,
+            "stop_on_fault": True,
+            "yaw_limit_enabled": False,
+            "max_yaw_deg": 35.0,
+            "ref_yaw_rad": 0.0,
+        }
+        self.run_started_at: Optional[float] = None
+
+        # Live serial state
+        self.ser: Optional[Any] = None
+        self.serial_port: str = "COM7"
+        self.serial_baud: int = 9600
+        self.serial_connected: bool = False
+        self.serial_thread: Optional[threading.Thread] = None
+        self.serial_stop_evt = threading.Event()
+        self.last_ack_event: Optional[asyncio.Event] = None
+        self.expected_ack_prefix: Optional[str] = None
+        self.seq_task: Optional[asyncio.Task] = None
+        self.wd_accum: List[float] = [0.0, 0.0]
+        self.live_grid: List[str] = ["U"] * (MAP_W * MAP_H)
+        self.map_parse_mode: Optional[str] = None  # 'MAP96' | 'MB48'
+        self.live_view12: Optional[List[float]] = None
+        self.latest_frame: Optional[Dict[str, Any]] = None
+
+        # Sim engine state
+        self.sim_proc: Optional[subprocess.Popen] = None
+        self.sim_lock = asyncio.Lock()
+        self.sim_speed: float = 1.0
+        self.sim_seed: int = 1
+        self.sim_running: bool = False
+        self.sim_maze_cache: Optional[Dict[str, Any]] = None
+        self.sim_map_cache: Optional[Dict[str, Any]] = None
+        self.reference_path: List[List[float]] = []
+
+        # Recording & Replay
+        self.recording_file: Optional[Path] = None
+        self.recording_handle: Optional[Any] = None
+        self.recording_t0: float = 0.0
+        self.replay_frames: List[Dict[str, Any]] = []
+        self.replay_idx: int = 0
+        self.replay_playing: bool = False
+        self.replay_speed: float = 1.0
+        self.replay_name: str = ""
+
+    # ------------------- Broadcast & Recording -------------------
+
+    async def broadcast(self, message: Dict[str, Any], record: bool = False) -> None:
+        if record and self.recording_handle is not None:
+            rec = {"dt": round(time.time() - self.recording_t0, 3), "event": message}
+            try:
+                self.recording_handle.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                self.recording_handle.flush()
+            except OSError:
+                pass
+
+        if not self.clients:
+            return
+        text = json.dumps(message, ensure_ascii=False)
+        stale: List[WebSocket] = []
+        for ws in list(self.clients):
+            try:
+                await ws.send_text(text)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.clients.discard(ws)
+
+    def start_recording(self, tag: str) -> None:
+        self.stop_recording()
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        path = SESSIONS_DIR / f"{stamp}_{self.mode}_{tag}.jsonl"
+        try:
+            self.recording_handle = open(path, "w", encoding="utf-8")
+            self.recording_file = path
+            self.recording_t0 = time.time()
+            meta = {
+                "dt": 0.0,
+                "event": {
+                    "type": "meta",
+                    "mode": self.mode,
+                    "start": self.start_xy,
+                    "goal": self.goal_xy,
+                    "created_at": stamp,
+                },
+            }
+            self.recording_handle.write(json.dumps(meta, ensure_ascii=False) + "\n")
+            if self.mode == "sim" and self.sim_maze_cache:
+                self.recording_handle.write(
+                    json.dumps({"dt": 0.0, "event": self.sim_maze_cache}, ensure_ascii=False) + "\n"
+                )
+        except OSError:
+            self.recording_handle = None
+
+    def stop_recording(self) -> None:
+        if self.recording_handle is not None:
+            try:
+                self.recording_handle.close()
+            except OSError:
+                pass
+            self.recording_handle = None
+
+    # ------------------- C Simulator Management -------------------
+
+    async def ensure_sim_started(self) -> None:
+        if self.sim_proc is not None and self.sim_proc.poll() is None:
+            return
+        exe = await asyncio.to_thread(ensure_sim_binary)
+        proc = subprocess.Popen(
+            [str(exe)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            cwd=str(REPO_ROOT),
+        )
+        self.sim_proc = proc
+        threading.Thread(target=self._sim_stdout_worker, args=(proc,), daemon=True).start()
+        await asyncio.sleep(0.08)
+
+    def _sim_stdout_worker(self, proc: subprocess.Popen) -> None:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if self.loop:
+                asyncio.run_coroutine_threadsafe(self._handle_sim_msg(msg), self.loop)
+
+    async def _send_sim_cmd(self, cmd: str, expected_lines: int = 1) -> None:
+        del expected_lines
+        async with self.sim_lock:
+            await self.ensure_sim_started()
+            if not self.sim_proc or not self.sim_proc.stdin:
+                return
+            try:
+                self.sim_proc.stdin.write(cmd.strip() + "\n")
+                self.sim_proc.stdin.flush()
+            except OSError:
+                return
+
+    async def _handle_sim_msg(self, msg: Dict[str, Any]) -> None:
+        mtype = msg.get("type")
+        if mtype == "maze":
+            self.sim_maze_cache = msg
+            if self.mode == "sim":
+                await self.broadcast(msg, record=True)
+        elif mtype == "map":
+            self.sim_map_cache = msg
+            if self.mode == "sim":
+                await self.broadcast(msg, record=True)
+        elif mtype == "ack":
+            ack_text = msg.get("msg", "")
+            await self.broadcast({"type": "terminal", "dir": "rx", "line": ack_text})
+            if self.expected_ack_prefix and ack_text.startswith(self.expected_ack_prefix):
+                if self.last_ack_event:
+                    self.last_ack_event.set()
+        elif mtype == "frame":
+            msg["source"] = "sim"
+            msg["ray_mode"] = "full72"
+            msg["fs"] = 0
+            msg["fs_hex"] = "0x00"
+            msg["rst"] = "sim"
+            self.sim_running = bool(msg.get("run") == 1)
+            self.latest_frame = msg
+            if self.mode == "sim":
+                await self.broadcast(msg, record=self.sim_running)
+                await self._check_guardrail(msg)
+                if not self.sim_running and self.run_started_at is not None:
+                    if msg.get("state") in ("DONE", "FAULT"):
+                        self.run_started_at = None
+                        self.stop_recording()
+
+    async def sim_loop(self) -> None:
+        await self.ensure_sim_started()
+        while True:
+            if self.mode == "sim" and self.sim_running:
+                steps = 2 if self.sim_speed >= 2.0 else 1
+                sleep_s = 0.020 / (self.sim_speed / steps)
+                await self._send_sim_cmd(f"STEP {steps}", expected_lines=steps + 1)
+                await asyncio.sleep(max(0.004, sleep_s))
+            else:
+                await asyncio.sleep(0.04)
+
+    async def compute_reference_trajectory(self, seed: int, sx: float, sy: float, gx: float, gy: float) -> List[List[float]]:
+        """Run a fast background C-Sim pass to produce a ghost reference path for Live/Sim overlay."""
+        exe = await asyncio.to_thread(ensure_sim_binary)
+
+        def _run_batch() -> List[List[float]]:
+            p = subprocess.Popen(
+                [str(exe)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                cwd=str(REPO_ROOT),
+            )
+            assert p.stdin is not None and p.stdout is not None
+            cmds = [f"INIT {seed} {sx:.2f} {sy:.2f} {gx:.2f} {gy:.2f} 0", "GO"]
+            for _ in range(25):
+                cmds.append("STEP 120")
+            cmds.append("QUIT")
+            out, _ = p.communicate("\n".join(cmds) + "\n", timeout=4.0)
+            pts: List[List[float]] = []
+            for ln in out.splitlines():
+                if not ln.startswith('{"type":"frame"'):
+                    continue
+                try:
+                    fr = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                tp = fr.get("true_pose") or fr.get("pose")
+                if tp:
+                    if not pts or math.hypot(tp[0] - pts[-1][0], tp[1] - pts[-1][1]) >= 0.04:
+                        pts.append([round(tp[0], 3), round(tp[1], 3)])
+                if fr.get("state") in ("DONE", "FAULT"):
+                    break
+            return pts
+
+        self.reference_path = await asyncio.to_thread(_run_batch)
+        await self.broadcast({"type": "reference_path", "points": self.reference_path})
+        return self.reference_path
+
+    # ------------------- Live Serial Management -------------------
+
+    def list_serial_ports(self) -> List[Dict[str, str]]:
+        if list_ports is None:
+            return []
+        result = []
+        for p in list_ports.comports():
+            result.append({"port": p.device, "desc": p.description or p.device})
+        return result
+
+    async def connect_serial(self, port: str, baud: int) -> Dict[str, Any]:
+        await self.disconnect_serial()
+        if serial is None:
+            return {"ok": False, "error": "pyserial 未安装"}
+
+        def _open() -> Any:
+            s = serial.Serial()
+            s.port = port
+            s.baudrate = baud
+            s.dtr = False
+            s.rts = False
+            s.timeout = 0.08
+            s.write_timeout = 0.6
+            s.open()
+            return s
+
+        try:
+            self.ser = await asyncio.wait_for(asyncio.to_thread(_open), timeout=6.0)
+        except Exception as exc:
+            self.ser = None
+            return {"ok": False, "error": f"打开 {port}@{baud} 失败: {exc}"}
+
+        self.serial_port = port
+        self.serial_baud = baud
+        self.serial_connected = True
+        self.start_set_since_connect = False
+        self.wd_accum = [0.0, 0.0]
+        self.live_grid = ["U"] * (MAP_W * MAP_H)
+        self.serial_stop_evt.clear()
+        self.serial_thread = threading.Thread(target=self._serial_reader_worker, daemon=True)
+        self.serial_thread.start()
+        await self.broadcast(self.status_snapshot())
+        return {"ok": True, "port": port, "baud": baud}
+
+    async def disconnect_serial(self) -> None:
+        self.serial_stop_evt.set()
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+        self.serial_connected = False
+        await self.broadcast(self.status_snapshot())
+
+    def _write_serial_raw(self, cmd: str) -> bool:
+        if not self.ser or not self.serial_connected:
+            return False
+        try:
+            self.ser.write((cmd.strip() + "\n").encode("ascii", errors="ignore"))
+            self.ser.flush()
+            return True
+        except Exception:
+            return False
+
+    def _serial_reader_worker(self) -> None:
+        buf = ""
+        while not self.serial_stop_evt.is_set() and self.ser is not None:
+            try:
+                chunk = self.ser.read(1024)
+            except Exception:
+                break
+            if not chunk:
+                continue
+            buf += chunk.decode("ascii", errors="replace")
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                clean = line.strip("\r\n")
+                if not clean.strip():
+                    continue
+                if self.loop:
+                    asyncio.run_coroutine_threadsafe(self._on_serial_line(clean), self.loop)
+        self.serial_connected = False
+        if self.loop:
+            asyncio.run_coroutine_threadsafe(self.broadcast(self.status_snapshot()), self.loop)
+
+    async def _on_serial_line(self, line: str) -> None:
+        stripped = line.strip()
+
+        # 1) High-rate 36-beam compressed LiDAR frame `L <72 hex>`
+        l_rays = parse_l_frame(stripped)
+        if l_rays is not None:
+            evt = {"type": "lidar36", "rays": l_rays}
+            if self.mode == "live":
+                await self.broadcast(evt, record=True)
+            return
+
+        # 2) Map headers & progressive rows (`MAP 96 96 ...` or `MB 48 ...`)
+        if stripped.startswith("MAP "):
+            self.map_parse_mode = "MAP96"
+            await self.broadcast({"type": "terminal", "dir": "rx", "line": stripped})
+            return
+        if stripped.startswith("MB "):
+            self.map_parse_mode = "MB48"
+            await self.broadcast({"type": "terminal", "dir": "rx", "line": stripped})
+            return
+
+        m_row = HEX_ROW_RE.match(line)
+        if m_row and self.map_parse_mode in ("MAP96", "MB48"):
+            row_idx = int(m_row.group(1), 16)
+            chars = m_row.group(2)
+            if self.map_parse_mode == "MAP96" and row_idx < MAP_H:
+                for x, ch in enumerate(chars[:MAP_W]):
+                    self.live_grid[row_idx * MAP_W + x] = (
+                        "O" if ch == "#" else ("F" if ch == "." else "U")
+                    )
+                if row_idx % 8 == 7 or row_idx == MAP_H - 1:
+                    await self._emit_live_map()
+                if row_idx >= MAP_H - 1:
+                    self.map_parse_mode = None
+                return
+            if self.map_parse_mode == "MB48" and row_idx < 48:
+                for x, ch in enumerate(chars[:48]):
+                    val = "O" if ch == "#" else None
+                    for dy in range(2):
+                        for dx in range(2):
+                            idx = (row_idx * 2 + dy) * MAP_W + (x * 2 + dx)
+                            if val == "O":
+                                self.live_grid[idx] = "O"
+                            elif self.live_grid[idx] == "O":
+                                self.live_grid[idx] = "U"
+                if row_idx % 6 == 0:
+                    await self._emit_live_map()
+                if row_idx == 0:
+                    self.map_parse_mode = None
+                return
+
+        await self.broadcast({"type": "terminal", "dir": "rx", "line": stripped})
+
+        # 3) Command echo ACKs (`BT: START`, `BT: GOAL`, `BT: GO`, `BT: STOP`)
+        if stripped.startswith("BT:"):
+            if stripped.startswith("BT: START"):
+                self.start_set_since_connect = True
+                self.wd_accum = [0.0, 0.0]
+                self.live_grid = ["U"] * (MAP_W * MAP_H)
+                await self._emit_live_map()
+            if self.expected_ack_prefix and stripped.startswith(self.expected_ack_prefix):
+                if self.last_ack_event:
+                    self.last_ack_event.set()
+            return
+
+        # 4) Stationary 12-sector probe `VIEW2 <12 floats>`
+        if stripped.startswith("VIEW2 "):
+            try:
+                sects = [float(x) for x in stripped.split()[1:13]]
+                if len(sects) == 12:
+                    self.live_view12 = sects
+                    await self.broadcast({"type": "view12", "sectors": sects}, record=True)
+            except ValueError:
+                pass
+            return
+
+        # 5) Main 1 Hz `AMR st=...` telemetry line
+        amr = parse_amr_line(stripped)
+        if amr is not None:
+            self.wd_accum[0] = round(self.wd_accum[0] + amr["wd_delta"][0], 3)
+            self.wd_accum[1] = round(self.wd_accum[1] + amr["wd_delta"][1], 3)
+            frame = {
+                "type": "frame",
+                "source": "live",
+                "t": round(time.time() - self.run_started_at, 2) if self.run_started_at else 0.0,
+                "state": amr["state"],
+                "run": amr["run"],
+                "pose": amr["pose"],
+                "goal": self.goal_xy,
+                "start": self.start_xy,
+                "cmd": amr["cmd"],
+                "front": amr["front"],
+                "left": amr["left"],
+                "right": amr["right"],
+                "gz": amr["gz"],
+                "gpk": amr["gpk"],
+                "wd": list(self.wd_accum),
+                "wd_delta": amr["wd_delta"],
+                "hz": amr["hz"],
+                "iz_ms": amr["iz_ms"],
+                "oz_ms": amr["oz_ms"],
+                "map_occ": amr["map_occ"],
+                "path_len": amr["path_len"],
+                "gd": amr["gd"],
+                "scan_pts": amr["scan_pts"],
+                "lid_scans": amr["lid_scans"],
+                "imu_samples": amr["imu_samples"],
+                "imu_errors": amr["imu_errors"],
+                "fs": amr["fs"],
+                "fs_hex": amr["fs_hex"],
+                "estop": amr["estop"],
+                "rst": amr["rst"],
+                "ray_mode": "sectors3",
+            }
+            self.latest_frame = frame
+            if self.mode == "live":
+                await self.broadcast(frame, record=bool(amr["run"] == 1))
+                await self._check_guardrail(frame)
+                if amr["run"] == 0 and amr["state"] in ("DONE", "FAULT") and self.run_started_at:
+                    self.run_started_at = None
+                    self.stop_recording()
+
+    async def _emit_live_map(self) -> None:
+        occ = sum(1 for c in self.live_grid if c == "O")
+        msg = {
+            "type": "map",
+            "w": MAP_W,
+            "h": MAP_H,
+            "ox": MAP_OX,
+            "oy": MAP_OY,
+            "res": MAP_RES,
+            "occ": occ,
+            "rle": encode_grid_rle(self.live_grid),
+        }
+        await self.broadcast(msg, record=True)
+
+    # ------------------- Echo-Verified Command Sequencer -------------------
+
+    async def send_command_wait_ack(self, cmd: str, ack_prefix: str, timeout: float = 2.5) -> bool:
+        self.expected_ack_prefix = ack_prefix
+        self.last_ack_event = asyncio.Event()
+        await self.broadcast({"type": "terminal", "dir": "tx", "line": cmd})
+
+        if self.mode == "sim":
+            if cmd.startswith("S "):
+                parts = cmd.split()
+                await self._send_sim_cmd(f"START {parts[1]} {parts[2]} 0", expected_lines=4)
+            elif cmd.startswith("E "):
+                parts = cmd.split()
+                await self._send_sim_cmd(f"GOAL {parts[1]} {parts[2]}", expected_lines=3)
+            elif cmd == "G":
+                await self._send_sim_cmd("GO", expected_lines=1)
+            elif cmd == "X":
+                await self._send_sim_cmd("STOP", expected_lines=2)
+        elif self.mode == "live":
+            if not self._write_serial_raw(cmd):
+                self.expected_ack_prefix = None
+                return False
+        else:
+            return False
+
+        try:
+            await asyncio.wait_for(self.last_ack_event.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self.expected_ack_prefix = None
+
+    async def emergency_stop(self, reason: str = "手动触发急停 (X)") -> None:
+        if self.seq_task and not self.seq_task.done():
+            self.seq_task.cancel()
+        self.run_started_at = None
+        if self.mode == "sim":
+            self.sim_running = False
+            await self._send_sim_cmd("STOP", expected_lines=2)
+        elif self.mode == "live":
+            self._write_serial_raw("X")
+        self.stop_recording()
+        await self.broadcast(
+            {
+                "type": "guard_alert",
+                "reason": reason,
+                "ts": time.strftime("%H:%M:%S"),
+            }
+        )
+        await self.broadcast({"type": "handshake", "stage": "stopped", "detail": reason})
+
+    async def _check_guardrail(self, frame: Dict[str, Any]) -> None:
+        if not self.guard.get("enabled") or frame.get("run") != 1:
+            return
+        now = time.time()
+        if self.run_started_at and (now - self.run_started_at) > float(self.guard["timeout_s"]):
+            await self.emergency_stop(f"安全护栏触发：单程超时 > {self.guard['timeout_s']:.0f}s")
+            return
+        if self.guard.get("stop_on_fault") and int(frame.get("fs", 0)) != 0:
+            await self.emergency_stop(f"安全护栏触发：故障标志位 fs={frame.get('fs_hex')}")
+            return
+        front = float(frame.get("front", 9.9))
+        min_front = float(self.guard.get("min_front_m", 0.14))
+        if 0.01 < front < min_front and frame.get("cmd", [0.0, 0.0])[0] > 0.02:
+            await self.emergency_stop(f"安全护栏触发：前向测距 {front:.2f}m < {min_front:.2f}m")
+            return
+        if self.guard.get("yaw_limit_enabled"):
+            th = float(frame.get("pose", [0, 0, 0])[2])
+            ref = float(self.guard.get("ref_yaw_rad", 0.0))
+            diff = abs(math.atan2(math.sin(th - ref), math.cos(th - ref))) * 57.29578
+            limit = float(self.guard.get("max_yaw_deg", 35.0))
+            if diff > limit:
+                await self.emergency_stop(f"安全护栏触发：偏航角 {diff:.1f}° 超过阈值 {limit:.0f}°")
+
+    async def dispatch_mission(self, sx: float, sy: float, gx: float, gy: float, retain_map: bool) -> None:
+        if self.seq_task and not self.seq_task.done():
+            self.seq_task.cancel()
+
+        async def _sequence() -> None:
+            self.start_xy = [round(sx, 2), round(sy, 2)]
+            self.goal_xy = [round(gx, 2), round(gy, 2)]
+            steps: List[tuple[str, str, str]] = []
+            if not retain_map:
+                steps.append((f"S {sx:.2f} {sy:.2f}", "BT: START", "设置起点与清图 (S)"))
+            steps.append((f"E {gx:.2f} {gy:.2f}", "BT: GOAL", "锁定目标格 (E)"))
+            steps.append(("G", "BT: GO", "启动自主导航 (G)"))
+
+            for idx, (cmd, ack, label) in enumerate(steps):
+                await self.broadcast(
+                    {
+                        "type": "handshake",
+                        "stage": "waiting",
+                        "step": idx + 1,
+                        "total": len(steps),
+                        "cmd": cmd,
+                        "detail": f"正在发送 `{cmd}`，等待 `{ack}` 回显...",
+                    }
+                )
+                ok = await self.send_command_wait_ack(cmd, ack, timeout=3.0)
+                if not ok:
+                    await self.broadcast(
+                        {
+                            "type": "handshake",
+                            "stage": "error",
+                            "cmd": cmd,
+                            "detail": f"`{cmd}` 未收到 `{ack}` 回显，已中止后续指令防止丢包！",
+                        }
+                    )
+                    return
+                await asyncio.sleep(0.12)
+
+            self.run_started_at = time.time()
+            if self.latest_frame:
+                self.guard["ref_yaw_rad"] = float(self.latest_frame.get("pose", [0, 0, 0])[2])
+            else:
+                self.guard["ref_yaw_rad"] = 0.0
+            tag = "retain" if retain_map else "fresh"
+            self.start_recording(tag)
+            if self.mode == "sim":
+                self.sim_running = True
+            await self.broadcast(
+                {
+                    "type": "handshake",
+                    "stage": "running",
+                    "detail": f"握手全部通过（{'保留地图续跑' if retain_map else '全新建图出发'}），导航运行中",
+                }
+            )
+
+        self.seq_task = asyncio.create_task(_sequence())
+
+    # ------------------- Replay Engine -------------------
+
+    def list_sessions(self) -> List[Dict[str, Any]]:
+        items = []
+        for p in sorted(SESSIONS_DIR.glob("*.jsonl"), reverse=True):
+            items.append(
+                {
+                    "name": p.name,
+                    "size_kb": round(p.stat().st_size / 1024.0, 1),
+                    "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p.stat().st_mtime)),
+                }
+            )
+        return items
+
+    async def ensure_demo_session(self) -> None:
+        """Create a pre-recorded showcase replay from real C firmware stack if sessions dir is empty."""
+        if any(SESSIONS_DIR.glob("*.jsonl")):
+            return
+        exe = await asyncio.to_thread(ensure_sim_binary)
+
+        def _generate() -> None:
+            p = subprocess.Popen(
+                [str(exe)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                cwd=str(REPO_ROOT),
+            )
+            cmds = ["INIT 1 0.35 0.35 3.15 3.15 0", "GO"]
+            for _ in range(18):
+                cmds.append("STEP 100")
+            cmds.extend(["GOAL 0.35 0.35", "GO"])
+            for _ in range(14):
+                cmds.append("STEP 100")
+            cmds.append("QUIT")
+            out, _ = p.communicate("\n".join(cmds) + "\n", timeout=6.0)
+            demo_path = SESSIONS_DIR / "showcase_diagonal_roundtrip_5x5.jsonl"
+            t_cursor = 0.0
+            with open(demo_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "dt": 0.0,
+                            "event": {
+                                "type": "meta",
+                                "title": "5×5 未知迷宫对角探索 (4,0)→(0,4) + 保留地图回程",
+                                "mode": "sim",
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                for ln in out.splitlines():
+                    if not ln.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(ln)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") == "frame":
+                        ev["source"] = "replay"
+                        ev["ray_mode"] = "full72"
+                        ev["fs"] = 0
+                        ev["fs_hex"] = "0x00"
+                        t_cursor = round(t_cursor + 0.02, 3)
+                    fh.write(json.dumps({"dt": t_cursor, "event": ev}, ensure_ascii=False) + "\n")
+
+        await asyncio.to_thread(_generate)
+
+    async def load_replay(self, filename: str) -> bool:
+        target = SESSIONS_DIR / Path(filename).name
+        if not target.exists():
+            return False
+        records: List[Dict[str, Any]] = []
+        with open(target, "r", encoding="utf-8") as fh:
+            for ln in fh:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    records.append(json.loads(ln))
+                except json.JSONDecodeError:
+                    continue
+        self.replay_frames = records
+        self.replay_idx = 0
+        self.replay_name = target.name
+        self.replay_playing = False
+        await self.broadcast(
+            {
+                "type": "replay_info",
+                "name": self.replay_name,
+                "total": len(self.replay_frames),
+                "index": 0,
+                "playing": False,
+            }
+        )
+        # Emit initial maze/map/first frame
+        await self.seek_replay(0)
+        return True
+
+    async def seek_replay(self, target_idx: int) -> None:
+        if not self.replay_frames:
+            return
+        idx = max(0, min(len(self.replay_frames) - 1, target_idx))
+        last_maze = None
+        last_map = None
+        last_frame = None
+        for i in range(idx + 1):
+            ev = self.replay_frames[i].get("event", {})
+            et = ev.get("type")
+            if et == "maze":
+                last_maze = ev
+            elif et == "map":
+                last_map = ev
+            elif et == "frame":
+                last_frame = ev
+        self.replay_idx = idx
+        if last_maze:
+            await self.broadcast(last_maze)
+        if last_map:
+            await self.broadcast(last_map)
+        if last_frame:
+            await self.broadcast(last_frame)
+        await self.broadcast(
+            {
+                "type": "replay_info",
+                "name": self.replay_name,
+                "total": len(self.replay_frames),
+                "index": self.replay_idx,
+                "playing": self.replay_playing,
+            }
+        )
+
+    async def replay_loop(self) -> None:
+        while True:
+            if self.mode == "replay" and self.replay_playing and self.replay_frames:
+                if self.replay_idx >= len(self.replay_frames) - 1:
+                    self.replay_playing = False
+                    await self.broadcast(
+                        {
+                            "type": "replay_info",
+                            "name": self.replay_name,
+                            "total": len(self.replay_frames),
+                            "index": self.replay_idx,
+                            "playing": False,
+                        }
+                    )
+                else:
+                    cur_dt = float(self.replay_frames[self.replay_idx].get("dt", 0.0))
+                    self.replay_idx += 1
+                    nxt = self.replay_frames[self.replay_idx]
+                    nxt_dt = float(nxt.get("dt", cur_dt))
+                    ev = nxt.get("event", {})
+                    if ev:
+                        await self.broadcast(ev)
+                    if self.replay_idx % 10 == 0:
+                        await self.broadcast(
+                            {
+                                "type": "replay_info",
+                                "name": self.replay_name,
+                                "total": len(self.replay_frames),
+                                "index": self.replay_idx,
+                                "playing": self.replay_playing,
+                            }
+                        )
+                    wait_s = max(0.0, (nxt_dt - cur_dt) / max(0.25, self.replay_speed))
+                    if wait_s > 0.002:
+                        await asyncio.sleep(min(0.25, wait_s))
+                    continue
+            await asyncio.sleep(0.05)
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        return {
+            "type": "status",
+            "mode": self.mode,
+            "serial_connected": self.serial_connected,
+            "serial_port": self.serial_port,
+            "serial_baud": self.serial_baud,
+            "start_set_since_connect": self.start_set_since_connect,
+            "sim_seed": self.sim_seed,
+            "sim_speed": self.sim_speed,
+            "guard": self.guard,
+            "ports": self.list_serial_ports(),
+            "sessions": self.list_sessions(),
+        }
+
+
+hub = RoverHub()
+app = FastAPI(title="EBU6470U LiDAR Rover Console")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    hub.loop = asyncio.get_running_loop()
+    await hub.ensure_demo_session()
+    asyncio.create_task(hub.sim_loop())
+    asyncio.create_task(hub.replay_loop())
+
+
+@app.get("/api/status")
+async def api_status() -> JSONResponse:
+    return JSONResponse(hub.status_snapshot())
+
+
+@app.post("/api/acceptance_note")
+async def api_acceptance_note(payload: Dict[str, Any]) -> JSONResponse:
+    level = str(payload.get("level", "L1"))
+    verdict = str(payload.get("verdict", "PASS"))
+    note = str(payload.get("note", "")).strip()
+    fr = hub.latest_frame or {}
+    pose = fr.get("pose", [0, 0, 0])
+    wd = fr.get("wd", [0, 0])
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    md_path = REPORTS_DIR / "acceptance_log_2026-12-07.md"
+    header_needed = not md_path.exists()
+    line = (
+        f"| {stamp} | {level} | **{verdict}** | {hub.mode} | "
+        f"`({pose[0]:.2f}, {pose[1]:.2f}, {pose[2]:.2f})` | "
+        f"`{wd[0]:.2f} / {wd[1]:.2f}` | `{fr.get('hz', 0)}` | `{fr.get('gpk', 0):.1f}` | "
+        f"`{fr.get('fs_hex', '0x00')}` | {note or '-'} |\n"
+    )
+    with open(md_path, "a", encoding="utf-8") as fh:
+        if header_needed:
+            fh.write("# EBU6470U 阶梯验收与实验记录\n\n")
+            fh.write("| 时间 | 级别 | 结果 | 模式 | 最终 Pose (x,y,θ) | 轮位移 L/R (m) | Hz | Gpk (°/s) | 故障位 | 现场备注 |\n")
+            fh.write("|---|---|---|---|---|---|---|---|---|---|\n")
+        fh.write(line)
+    return JSONResponse({"ok": True, "path": str(md_path), "entry": line.strip()})
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket) -> None:
+    await ws.accept()
+    hub.clients.add(ws)
+    try:
+        await ws.send_text(json.dumps(hub.status_snapshot(), ensure_ascii=False))
+        if hub.mode == "sim":
+            await hub.ensure_sim_started()
+            if hub.sim_maze_cache:
+                await ws.send_text(json.dumps(hub.sim_maze_cache, ensure_ascii=False))
+            if hub.sim_map_cache:
+                await ws.send_text(json.dumps(hub.sim_map_cache, ensure_ascii=False))
+            if hub.latest_frame:
+                await ws.send_text(json.dumps(hub.latest_frame, ensure_ascii=False))
+
+        while True:
+            raw = await ws.receive_text()
+            msg = json.loads(raw)
+            action = msg.get("action")
+
+            if action == "set_mode":
+                new_mode = msg.get("mode", "sim")
+                if new_mode in ("sim", "live", "replay"):
+                    hub.sim_running = False
+                    hub.replay_playing = False
+                    hub.mode = new_mode
+                    await hub.broadcast(hub.status_snapshot())
+                    if new_mode == "sim":
+                        await hub.ensure_sim_started()
+                        if hub.sim_maze_cache:
+                            await hub.broadcast(hub.sim_maze_cache)
+                        if hub.sim_map_cache:
+                            await hub.broadcast(hub.sim_map_cache)
+                    elif new_mode == "replay":
+                        sessions = hub.list_sessions()
+                        if sessions and not hub.replay_frames:
+                            await hub.load_replay(sessions[0]["name"])
+
+            elif action == "list_ports":
+                await hub.broadcast(hub.status_snapshot())
+
+            elif action == "connect_serial":
+                res = await hub.connect_serial(
+                    str(msg.get("port", "COM7")), int(msg.get("baud", 9600))
+                )
+                await ws.send_text(json.dumps({"type": "serial_result", **res}, ensure_ascii=False))
+
+            elif action == "disconnect_serial":
+                await hub.disconnect_serial()
+
+            elif action == "dispatch_mission":
+                await hub.dispatch_mission(
+                    float(msg["sx"]),
+                    float(msg["sy"]),
+                    float(msg["gx"]),
+                    float(msg["gy"]),
+                    bool(msg.get("retain_map", False)),
+                )
+
+            elif action == "emergency_stop":
+                await hub.emergency_stop(str(msg.get("reason", "手动按下急停 (X)")))
+
+            elif action == "raw_cmd":
+                cmd_str = str(msg.get("cmd", "")).strip()
+                if cmd_str:
+                    await hub.broadcast({"type": "terminal", "dir": "tx", "line": cmd_str})
+                    if hub.mode == "live":
+                        hub._write_serial_raw(cmd_str)
+                    elif hub.mode == "sim":
+                        if cmd_str == "X":
+                            await hub.emergency_stop("手动停车 (X)")
+                        elif cmd_str == "G":
+                            await hub.send_command_wait_ack("G", "BT: GO")
+                            hub.sim_running = True
+
+            elif action == "update_guard":
+                for k in (
+                    "enabled",
+                    "timeout_s",
+                    "min_front_m",
+                    "stop_on_fault",
+                    "yaw_limit_enabled",
+                    "max_yaw_deg",
+                ):
+                    if k in msg:
+                        hub.guard[k] = msg[k]
+                await hub.broadcast(hub.status_snapshot())
+
+            elif action == "sim_seed":
+                seed = max(1, int(msg.get("seed", 1)))
+                hub.sim_seed = seed
+                hub.sim_running = False
+                await hub._send_sim_cmd(f"SEED {seed}", expected_lines=3)
+                await hub.broadcast(hub.status_snapshot())
+
+            elif action == "sim_speed":
+                hub.sim_speed = max(0.25, min(6.0, float(msg.get("speed", 1.0))))
+                await hub.broadcast(hub.status_snapshot())
+
+            elif action == "sim_toggle_wall":
+                kind = str(msg.get("kind", "v"))
+                wx = int(msg.get("x", 1))
+                wy = int(msg.get("y", 0))
+                await hub._send_sim_cmd(f"TOGGLE_WALL {kind} {wx} {wy}", expected_lines=2)
+
+            elif action == "compute_reference":
+                await hub.compute_reference_trajectory(
+                    int(msg.get("seed", hub.sim_seed)),
+                    float(msg.get("sx", hub.start_xy[0])),
+                    float(msg.get("sy", hub.start_xy[1])),
+                    float(msg.get("gx", hub.goal_xy[0])),
+                    float(msg.get("gy", hub.goal_xy[1])),
+                )
+
+            elif action == "clear_reference":
+                hub.reference_path = []
+                await hub.broadcast({"type": "reference_path", "points": []})
+
+            elif action == "replay_load":
+                await hub.load_replay(str(msg.get("name", "")))
+
+            elif action == "replay_play":
+                hub.replay_playing = bool(msg.get("playing", True))
+                if "speed" in msg:
+                    hub.replay_speed = max(0.25, min(6.0, float(msg["speed"])))
+                await hub.broadcast(
+                    {
+                        "type": "replay_info",
+                        "name": hub.replay_name,
+                        "total": len(hub.replay_frames),
+                        "index": hub.replay_idx,
+                        "playing": hub.replay_playing,
+                    }
+                )
+
+            elif action == "replay_seek":
+                hub.replay_playing = False
+                await hub.seek_replay(int(msg.get("index", 0)))
+
+    except WebSocketDisconnect:
+        hub.clients.discard(ws)
+    except Exception:
+        hub.clients.discard(ws)
+
+
+if WEB_DIST_DIR.exists():
+    app.mount("/assets", StaticFiles(directory=str(WEB_DIST_DIR / "assets")), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str) -> FileResponse:
+        candidate = WEB_DIST_DIR / full_path
+        if full_path and candidate.exists() and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(WEB_DIST_DIR / "index.html"))
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.environ.get("PORT", "8765"))
+    print(f"EBU6470U LiDAR Rover Console running at http://127.0.0.1:{port}")
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
