@@ -411,7 +411,7 @@ static void drive_sample(uint32_t now)
         return;
     }
     if (cmd.v > nav_v_ramp) {
-        nav_v_ramp += 3.00f * dt;
+        nav_v_ramp += 3.60f * dt;
         if (nav_v_ramp > cmd.v) nav_v_ramp = cmd.v;
         cmd.v = nav_v_ramp;
     } else {
@@ -460,11 +460,11 @@ static void navigation_service(bool planning)
          * wall-bounded straight corridor. At open intersections (left/right >
          * 0.55 m), near a corner wall (< 0.24 m), or while curving (|w| >= 0.35),
          * pause cleanly so we never overshoot a doorway or drift into an inner corner. */
-        if (forward_clear() && mission.dbg_front > 0.52f &&
+        if (forward_clear() && mission.dbg_front > 0.56f &&
             mission.dbg_left > 0.24f && mission.dbg_right > 0.24f &&
             mission.dbg_left < 0.55f && mission.dbg_right < 0.55f &&
             nav_cmd.v > 0.05f && amr_absf(nav_cmd.w) < 0.35f) {
-            float cap = (mission.dbg_front > 0.64f) ? 0.36f : 0.28f;
+            float cap = (mission.dbg_front > 0.68f) ? 0.44f : 0.34f;
             if (nav_cmd.v > cap) nav_cmd.v = cap;
             nav_cmd.w = amr_clampf(nav_cmd.w, -0.25f, 0.25f);
             navigation_paused = false;

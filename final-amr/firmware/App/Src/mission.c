@@ -354,10 +354,9 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
             reactive_replan = true;
         } else if (!reaches_goal && !pivoting &&
                    !(turning && active_clear && end_remain >= 0.30f)) {
-            if (m->replan_timer >= 1.00f && !endpoint_has_unknown(m)) {
-                /* Active frontier is already fully mapped (e.g. a dead-end pocket
-                 * just closed off ahead): bail out immediately instead of driving
-                 * deeper into it. */
+            if (m->replan_timer >= 0.75f && !endpoint_has_unknown(m)) {
+                /* Active frontier is already fully mapped (dead-end pocket just
+                 * closed off ahead): bail out promptly instead of driving deeper. */
                 reactive_replan = true;
             } else if (m->replan_timer >= 1.50f && m->path.count >= 5u && end_remain < 0.35f) {
                 reactive_replan = true;
@@ -386,7 +385,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
         }
     }
     bool need_plan = ((m->path.count == 0) || m->replan_now || reactive_replan || periodic_replan) &&
-                     (m->map_updates >= 5u);
+                     (m->map_updates >= 4u);
 
     if (m->path.count > 0 && m->path_idx + 1 >= m->path.count && end_remain < AMR_WAYPOINT_TOL_M) {
         need_plan = true;
@@ -442,7 +441,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
      * faster and safer than creeping round a circle when there is clearance. */
     if (front > AMR_FRONT_STOP_M && amr_absf(heading_error) > 1.10f) {
         cmd.v = 0.0f;
-        cmd.w = amr_clampf(2.6f * heading_error, -2.2f, 2.2f);
+        cmd.w = amr_clampf(3.0f * heading_error, -3.1f, 3.1f);
         m->last_cmd = cmd;
         return cmd;
     }
@@ -482,28 +481,28 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     m->block_timer = 0.0f;
     m->blocking = false;
 
-    float v_des = 2.0f * end_dist + 0.12f;
+    float v_des = 2.2f * end_dist + 0.14f;
     float v_cap = AMR_V_MAX;
     float abs_err = amr_absf(heading_error);
-    bool open_curve = (clearance.front > 0.46f && clearance.left > 0.25f && clearance.right > 0.25f);
-    float stop_err = open_curve ? 0.95f : 0.55f;
+    bool open_curve = (clearance.front > 0.48f && clearance.left > 0.25f && clearance.right > 0.25f);
+    float stop_err = open_curve ? 1.00f : 0.55f;
     if (abs_err > stop_err) {
         /* Pivot cleanly inside the corridor centreline instead of carrying
          * high forward speed diagonally into corner walls. */
         v_cap = 0.0f;
     } else if (abs_err > 0.18f) {
         float frac = (abs_err - 0.18f) / (stop_err - 0.18f);
-        float min_frac = open_curve ? 0.36f : 0.35f;
+        float min_frac = open_curve ? 0.48f : 0.35f;
         v_cap *= 1.0f - (1.0f - min_frac) * frac;
     }
     if (v_des > v_cap) {
         v_des = v_cap;
     }
-    if (front < 0.54f) {
-        v_des *= amr_clampf((front - AMR_FRONT_STOP_M) / (0.54f - AMR_FRONT_STOP_M), 0.0f, 1.0f);
+    if (front < 0.60f) {
+        v_des *= amr_clampf((front - AMR_FRONT_STOP_M) / (0.60f - AMR_FRONT_STOP_M), 0.0f, 1.0f);
     }
     cmd.v = v_des;
-    cmd.w = amr_clampf(2.6f * heading_error, -2.2f, 2.2f);
+    cmd.w = amr_clampf(3.0f * heading_error, -3.0f, 3.0f);
 
     /* Side scrape guard: keep the rover away from corridor walls and block
      * early corner-cutting turns toward a wall that is already within 20 cm. */
@@ -512,7 +511,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
         if (flank < 0.24f && amr_absf(heading_error) < 0.70f) {
             float push = amr_clampf(5.0f * (0.24f - flank) + 0.35f, 0.35f, 0.95f);
             bool wall_left = left < right;
-            cmd.w = amr_clampf(cmd.w + (wall_left ? -push : push), -2.2f, 2.2f);
+            cmd.w = amr_clampf(cmd.w + (wall_left ? -push : push), -3.0f, 3.0f);
             if (flank < 0.20f) {
                 if (wall_left && right > left + 0.05f && cmd.w > -0.25f) {
                     cmd.w = -0.25f;
@@ -520,7 +519,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
                     cmd.w = 0.25f;
                 }
             }
-            float max_v = (flank < 0.20f) ? 0.14f : 0.28f;
+            float max_v = (flank < 0.20f) ? 0.14f : 0.30f;
             if (cmd.v > max_v) {
                 cmd.v = max_v;
             }

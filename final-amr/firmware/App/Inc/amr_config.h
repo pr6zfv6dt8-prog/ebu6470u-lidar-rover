@@ -28,9 +28,9 @@
 #define AMR_ENABLE_ICP 0
 #endif
 
-#define AMR_V_MAX 0.54f
+#define AMR_V_MAX 0.60f
 #define AMR_V_MIN (-0.15f)
-#define AMR_W_MAX 2.40f
+#define AMR_W_MAX 3.10f
 #define AMR_A_MAX 1.20f
 #define AMR_ALPHA_MAX 6.0f
 

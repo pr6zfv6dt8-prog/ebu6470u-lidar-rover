@@ -13,8 +13,8 @@
 #define AMR_LEFT_MOTOR_SIGN (+1)
 #define AMR_RIGHT_MOTOR_SIGN (-1)
 #define AMR_WHEEL_BASE_M 0.160f
-#define AMR_MAX_WHEEL_MPS 0.66f
-#define AMR_MAX_DUTY_PERMILLE 760
+#define AMR_MAX_WHEEL_MPS 0.74f
+#define AMR_MAX_DUTY_PERMILLE 840
 #define AMR_BENCH_HEADING_GAIN 1.8f
 #define AMR_BENCH_HEADING_I 1.0f
 #define AMR_BENCH_TRIM_RATE (-0.6f)
@@ -36,7 +36,7 @@ static inline AmrCmd amr_navigation_feedback_step(AmrCmd cmd, float measured_w, 
         float w_err = cmd.w - measured_w;
         float correction = AMR_BENCH_TRIM_RATE * cmd.v + trim;
         float v_abs = amr_absf(cmd.v);
-        float w_lim = (v_abs > 0.36f) ? 1.0f : ((v_abs > 0.05f) ? 1.65f : 2.20f);
+        float w_lim = (v_abs > 0.48f) ? 1.0f : ((v_abs > 0.05f) ? 2.05f : 3.10f);
         float raw;
         if (dt <= 0.080f) correction += 0.5f * w_err;
         raw = cmd.w + correction;

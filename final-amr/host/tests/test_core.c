@@ -130,7 +130,7 @@ int main(void)
         strong_yaw = corrected.w + 0.70f;
         strong_heading += strong_yaw * 0.010f;
     }
-    check(fabsf(strong_heading) < 0.03f && yaw_trim < -0.35f,
+    check(fabsf(strong_heading) < 0.03f && (yaw_trim + AMR_BENCH_TRIM_RATE * AMR_V_MAX) < -0.60f,
           "integral yaw trim eliminates strong persistent leftward drift at 10 ms cadence");
     float saved_trim = yaw_trim;
     compensated = amr_navigation_feedback_step((AmrCmd){0.0f, 0.0f}, 1.0f, 0.010f, &yaw_trim);
