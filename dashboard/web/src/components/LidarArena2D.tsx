@@ -16,7 +16,7 @@ const VIEW_MIN = -0.28;
 const VIEW_MAX = 3.78;
 const VIEW_SPAN = VIEW_MAX - VIEW_MIN;
 
-export const LidarArena2D: React.FC = () => {
+export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const ui = useRoverUi();
@@ -52,6 +52,9 @@ export const LidarArena2D: React.FC = () => {
 
   useEffect(() => {
     let rafId = 0;
+    if (canvasRef.current) {
+      roverStore.canvas2d = canvasRef.current;
+    }
 
     const render = (now: number) => {
       const canvas = canvasRef.current;
@@ -490,7 +493,12 @@ export const LidarArena2D: React.FC = () => {
     };
 
     rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (roverStore.canvas2d === canvasRef.current) {
+        roverStore.canvas2d = null;
+      }
+    };
   }, []);
 
   const locatePointer = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -573,50 +581,26 @@ export const LidarArena2D: React.FC = () => {
         className={`w-full h-full block ${ui.wallEditMode ? 'cursor-pointer' : 'cursor-crosshair'}`}
       />
 
-      {/* Top-left floating HUD overlay */}
-      <div className="absolute top-3 left-3 flex flex-col gap-1.5 pointer-events-none">
-        <div className="bg-slate-950/80 backdrop-blur-md border border-slate-800/90 rounded-xl px-3.5 py-2 shadow-xl">
-          <div className="flex items-center gap-3 text-xs">
-            <span className="text-slate-400">当前格位</span>
-            <span className="font-mono font-bold text-cyan-300 text-sm">
-              ({curRow},{curCol})
-            </span>
-            <span className="text-slate-600">|</span>
-            <span className="font-mono text-slate-200">
-              x={pose[0].toFixed(2)}m · y={pose[1].toFixed(2)}m · θ={((pose[2] * 180) / Math.PI).toFixed(1)}°
-            </span>
-          </div>
-          <div className="flex items-center gap-3 mt-1 text-[11px] text-slate-400">
-            <span className="flex items-center gap-1">
-              <i className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /> 左键设起点 S
-            </span>
-            <span className="flex items-center gap-1">
-              <i className="w-2 h-2 rounded-full bg-amber-400 inline-block" /> 右键设终点 E
-            </span>
-            <span className="flex items-center gap-1">
-              <i className="w-2 h-2 rounded-full bg-rose-400 inline-block" /> 已建墙体 {frame?.map_occ ?? 0} 格
-            </span>
-          </div>
-        </div>
-
-        {hoverInfo && (
+      {/* Top-left compact coordinate hint */}
+      {!compact && hoverInfo && (
+        <div className="absolute top-14 left-3 pointer-events-none">
           <div className="bg-slate-900/85 backdrop-blur border border-cyan-500/30 rounded-lg px-2.5 py-1 text-[11px] font-mono text-cyan-200 w-fit">
             {ui.wallEditMode && hoverInfo.wallHit
               ? `点击切换墙体 [${hoverInfo.wallHit.kind.toUpperCase()} ${hoverInfo.wallHit.x},${hoverInfo.wallHit.y}]`
-              : `格 (${hoverInfo.row},${hoverInfo.col}) · 格心 (${cellToWorld(hoverInfo.row, hoverInfo.col).join(', ')})m`}
+              : `2D 格 (${hoverInfo.row},${hoverInfo.col}) · 格心 (${cellToWorld(hoverInfo.row, hoverInfo.col).join(', ')})m`}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
-      {/* Bottom-left layer toggles */}
-      <div className="absolute bottom-3 left-3 flex items-center gap-1.5 bg-slate-950/80 backdrop-blur-md border border-slate-800 rounded-xl p-1.5 text-xs">
+      {/* Bottom-right or bottom-left layer toggles */}
+      <div className="absolute bottom-3 right-3 flex items-center gap-1.5 bg-slate-950/85 backdrop-blur-md border border-slate-800 rounded-xl p-1.5 text-xs shadow-xl">
         <button
           onClick={() => roverStore.updateUi({ showLaserRays: !ui.showLaserRays })}
           className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
             ui.showLaserRays ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40' : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          激光束与余辉
+          激光与余辉
         </button>
         {(ui.mode === 'sim' || ui.mode === 'replay') && (
           <button
@@ -625,7 +609,7 @@ export const LidarArena2D: React.FC = () => {
               ui.showTruthWalls ? 'bg-slate-700/70 text-slate-200 border border-slate-600' : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            真值迷宫墙
+            真值墙
           </button>
         )}
         <button
@@ -634,7 +618,7 @@ export const LidarArena2D: React.FC = () => {
             ui.showPpiScope ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/40' : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          极坐标雷达盘
+          雷达盘
         </button>
       </div>
     </div>

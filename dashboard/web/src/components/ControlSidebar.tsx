@@ -1,7 +1,14 @@
 import React from 'react';
-import { ArrowLeftRight, Navigation, Play, RotateCcw, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { ArrowLeftRight, BookmarkCheck, Navigation, Play, RotateCcw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { cellToWorld, roverStore, useRoverUi } from '../store/roverStore';
 import { TelemetryCharts } from './TelemetryCharts';
+
+const CLASSIC_PRESETS: { label: string; start: [number, number]; goal: [number, number]; desc: string }[] = [
+  { label: '对角探索 (4,0)→(0,4)', start: [4, 0], goal: [0, 4], desc: '5×5 全场对角未知建图验收路线' },
+  { label: '死胡同绕行 (0,1)→(2,3)', start: [0, 1], goal: [2, 3], desc: '含死胡同 180° 掉头与多弯走廊' },
+  { label: '相邻格直行 (4,0)→(4,1)', start: [4, 0], goal: [4, 1], desc: 'L1 70cm 短段航向闭环基准测试' },
+  { label: '中轴穿行 (4,2)→(0,2)', start: [4, 2], goal: [0, 2], desc: '中路纵深探索测试' },
+];
 
 export const ControlSidebar: React.FC = () => {
   const ui = useRoverUi();
@@ -15,8 +22,12 @@ export const ControlSidebar: React.FC = () => {
     });
   };
 
+  const applyPreset = (start: [number, number], goal: [number, number]) => {
+    roverStore.updateUi({ startCell: start, goalCell: goal });
+  };
+
   const launchFresh = () => {
-    roverStore.updateUi({ guardAlert: null });
+    roverStore.updateUi({ guardAlert: null, completionSummary: null });
     roverStore.send({
       action: 'dispatch_mission',
       sx,
@@ -28,7 +39,7 @@ export const ControlSidebar: React.FC = () => {
   };
 
   const launchRetain = () => {
-    roverStore.updateUi({ guardAlert: null });
+    roverStore.updateUi({ guardAlert: null, completionSummary: null });
     roverStore.send({
       action: 'dispatch_mission',
       sx,
@@ -46,37 +57,68 @@ export const ControlSidebar: React.FC = () => {
   const hs = ui.handshake;
 
   return (
-    <aside className="w-[350px] shrink-0 h-full bg-slate-950/90 border-l border-slate-800/80 flex flex-col justify-between p-3.5 overflow-y-auto gap-3">
+    <aside className="w-[356px] shrink-0 h-full bg-slate-950/90 border-l border-slate-800/80 flex flex-col justify-between p-3.5 overflow-y-auto gap-3">
       <div className="flex flex-col gap-3">
-        {/* 1. Mission Dispatch Card */}
+        {/* 1. Mission Dispatch Card + Classic Route Presets */}
         <div className="bg-slate-900/75 border border-slate-800 rounded-2xl p-3.5 shadow-lg">
-          <div className="flex items-center justify-between mb-2.5">
+          <div className="flex items-center justify-between mb-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
               <Navigation className="w-3.5 h-3.5 text-cyan-400" />
               <span>A* 迷宫导航发射台</span>
             </div>
             <button
               onClick={swapStartGoal}
-              title="互换起点与终点（方便测试原路回程）"
-              className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition cursor-pointer"
+              title="互换起点与终点（一键切换返程目标）"
+              className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 transition cursor-pointer"
             >
-              <ArrowLeftRight className="w-3 h-3" /> 互换起终
+              <ArrowLeftRight className="w-3 h-3" /> 互换返程
             </button>
           </div>
 
+          {/* 1-Click Showcase Route Presets */}
+          <div className="mb-2.5">
+            <div className="text-[10px] text-slate-400 mb-1 flex items-center gap-1">
+              <BookmarkCheck className="w-3 h-3 text-cyan-400" />
+              <span>答辩与验收经典路线一键预设</span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {CLASSIC_PRESETS.map((p) => {
+                const active =
+                  ui.startCell[0] === p.start[0] &&
+                  ui.startCell[1] === p.start[1] &&
+                  ui.goalCell[0] === p.goal[0] &&
+                  ui.goalCell[1] === p.goal[1];
+                return (
+                  <button
+                    key={p.label}
+                    onClick={() => applyPreset(p.start, p.goal)}
+                    title={p.desc}
+                    className={`text-left px-2 py-1 rounded-lg text-[11px] font-mono transition cursor-pointer truncate border ${
+                      active
+                        ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200 font-semibold'
+                        : 'bg-slate-950/70 border-slate-800/80 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-2 mb-3">
-            <div className="bg-slate-950/80 border border-emerald-500/30 rounded-xl px-2.5 py-2">
+            <div className="bg-slate-950/80 border border-emerald-500/30 rounded-xl px-2.5 py-1.5">
               <div className="text-[10px] text-emerald-400 font-medium">起点 START (S)</div>
-              <div className="font-mono font-bold text-sm text-slate-100 mt-0.5">
+              <div className="font-mono font-bold text-sm text-slate-100">
                 格 ({ui.startCell[0]},{ui.startCell[1]})
               </div>
               <div className="font-mono text-[11px] text-slate-400">
                 {sx.toFixed(2)}, {sy.toFixed(2)} m
               </div>
             </div>
-            <div className="bg-slate-950/80 border border-amber-500/30 rounded-xl px-2.5 py-2">
+            <div className="bg-slate-950/80 border border-amber-500/30 rounded-xl px-2.5 py-1.5">
               <div className="text-[10px] text-amber-400 font-medium">终点 GOAL (E)</div>
-              <div className="font-mono font-bold text-sm text-slate-100 mt-0.5">
+              <div className="font-mono font-bold text-sm text-slate-100">
                 格 ({ui.goalCell[0]},{ui.goalCell[1]})
               </div>
               <div className="font-mono text-[11px] text-slate-400">
@@ -87,7 +129,7 @@ export const ControlSidebar: React.FC = () => {
 
           {ui.mode === 'live' && !ui.startSetSinceConnect && (
             <div className="mb-2.5 text-[11px] bg-amber-500/10 border border-amber-500/30 text-amber-200 rounded-lg px-2.5 py-1.5">
-              提示：重摆车或刚连蓝牙后，请先点「全新建图出发」发 S 对齐航向。
+              提示：重摆车或刚连蓝牙后，请先点「全新出发」发 S 对齐航向。
             </div>
           )}
 
@@ -193,7 +235,7 @@ export const ControlSidebar: React.FC = () => {
                 onChange={(e) => updateGuard({ yaw_limit_enabled: e.target.checked })}
                 className="accent-cyan-400 cursor-pointer"
               />
-              <span>直道测偏航保护 (L1短段测试用)</span>
+              <span>直道偏航保护 (L1短段测试用)</span>
             </label>
             <span className="font-mono text-cyan-300">±{ui.guard.max_yaw_deg}°</span>
           </div>

@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from 'react';
 
 export type DataSourceMode = 'sim' | 'live' | 'replay';
-export type ViewDimensionMode = '2d' | '3d'; // Reserved seam for future Three.js 3D view
+export type ViewDimensionMode = '2d' | '3d' | 'split';
+export type Camera3DPreset = 'orbit' | 'chase' | 'fpv';
 
 export interface GuardConfig {
   enabled: boolean;
@@ -23,6 +24,7 @@ export interface RoverFrame {
   goal: [number, number];
   start: [number, number];
   cmd: [number, number];
+  vel?: [number, number];
   front: number;
   left: number;
   right: number;
@@ -73,6 +75,28 @@ export interface ReplayInfo {
   playing: boolean;
 }
 
+export interface RunMetrics {
+  elapsedS: number;
+  distanceM: number;
+  exploredPct: number;
+  speedMps: number;
+  goalRemainM: number;
+  collisions: number;
+  replans: number;
+}
+
+export interface CompletionSummary {
+  startCell: [number, number];
+  goalCell: [number, number];
+  elapsedS: number;
+  distanceM: number;
+  exploredPct: number;
+  replans: number;
+  collisions: number;
+  finalPose: [number, number, number];
+  mode: DataSourceMode;
+}
+
 export const MAP_W = 96;
 export const MAP_H = 96;
 export const MAP_OX = -0.65;
@@ -112,14 +136,32 @@ export function decodeMapRle(rle: string, target: Uint8Array): void {
   }
 }
 
+export function computeArenaExploredPct(grid: Uint8Array): number {
+  // Arena [0, 3.50] x [0, 3.50] corresponds to gx, gy in [13, 82] (70 x 70 = 4900 cells)
+  const g0 = Math.round((0 - MAP_OX) / MAP_RES); // 13
+  const g1 = Math.round((ARENA_M - MAP_OX) / MAP_RES); // 83
+  let known = 0;
+  let total = 0;
+  for (let gy = g0; gy < g1; gy++) {
+    const rowOff = gy * MAP_W;
+    for (let gx = g0; gx < g1; gx++) {
+      total++;
+      if (grid[rowOff + gx] !== 0) known++;
+    }
+  }
+  return total > 0 ? Number(((known / total) * 100).toFixed(1)) : 0;
+}
+
 /**
- * Shared real-time world state bus designed so both the 2D tactical canvas and
- * a future Three.js 3D renderer consume the exact same geometry buffers.
+ * Shared real-time world state bus consumed simultaneously by both the 2D tactical
+ * canvas and the Three.js 3D hardware-accelerated renderer.
  */
 class RoverWorldStore {
-  // High-frequency Canvas buffers (mutated in-place for 60 FPS zero-GC rendering)
+  // High-frequency buffers (mutated in-place for 60 FPS zero-GC rendering)
   mapGrid = new Uint8Array(MAP_W * MAP_H);
+  mapVersion = 0;
   mazeSegments: [number, number, number, number][] = [];
+  mazeVersion = 0;
   laserHits: LaserHit[] = [];
   trail: [number, number][] = [];
   referencePath: [number, number][] = [];
@@ -128,11 +170,21 @@ class RoverWorldStore {
   telemetry: TelemetrySample[] = [];
   terminalLines: { dir: 'tx' | 'rx'; line: string; ts: string }[] = [];
 
-  // UI reactive snapshot (notifies React components)
+  canvas2d: HTMLCanvasElement | null = null;
+  canvas3d: HTMLCanvasElement | null = null;
+
+  private travelAccumM = 0;
+  private lastPoseForDist: [number, number] | null = null;
+  private wasRunning = false;
+  private legStartTimeS: number | null = null;
+
+  // UI reactive snapshot
   ui = {
     wsConnected: false,
     mode: 'sim' as DataSourceMode,
-    viewDimension: '2d' as ViewDimensionMode,
+    viewDimension: 'split' as ViewDimensionMode,
+    camera3dPreset: 'chase' as Camera3DPreset,
+    zenMode: false,
     serialConnected: false,
     serialPort: 'COM7',
     serialBaud: 9600,
@@ -166,6 +218,16 @@ class RoverWorldStore {
       index: 0,
       playing: false,
     } as ReplayInfo,
+    metrics: {
+      elapsedS: 0,
+      distanceM: 0,
+      exploredPct: 0,
+      speedMps: 0,
+      goalRemainM: 3.96,
+      collisions: 0,
+      replans: 0,
+    } as RunMetrics,
+    completionSummary: null as CompletionSummary | null,
     latestFrame: null as RoverFrame | null,
     drawerOpen: false,
     drawerTab: 'sim' as 'sim' | 'acceptance' | 'terminal',
@@ -235,10 +297,80 @@ class RoverWorldStore {
     }
   }
 
-  clearTrailAndHits() {
+  clearTrailAndHits(resetDistance = true) {
     this.trail = [];
     this.laserHits = [];
     this.telemetry = [];
+    if (resetDistance) {
+      this.travelAccumM = 0;
+      this.lastPoseForDist = null;
+      this.legStartTimeS = null;
+    }
+  }
+
+  exportScreenshotPng(): boolean {
+    const view = this.ui.viewDimension;
+    const c2 = this.canvas2d;
+    const c3 = this.canvas3d;
+    const sources: { canvas: HTMLCanvasElement; title: string }[] = [];
+
+    if ((view === '3d' || view === 'split') && c3 && c3.width > 0) {
+      sources.push({ canvas: c3, title: `3D 立体激光视图 (${this.ui.camera3dPreset.toUpperCase()})` });
+    }
+    if ((view === '2d' || view === 'split') && c2 && c2.width > 0) {
+      sources.push({ canvas: c2, title: '2D 战术栅格与 A* 沙盘' });
+    }
+    if (sources.length === 0) return false;
+
+    const gap = sources.length > 1 ? 16 : 0;
+    const headerH = 54;
+    const totalW = sources.reduce((acc, s) => acc + s.canvas.width, 0) + gap * (sources.length - 1);
+    const maxH = Math.max(...sources.map((s) => s.canvas.height));
+
+    const out = document.createElement('canvas');
+    out.width = totalW;
+    out.height = maxH + headerH;
+    const ctx = out.getContext('2d');
+    if (!ctx) return false;
+
+    ctx.fillStyle = '#060a12';
+    ctx.fillRect(0, 0, out.width, out.height);
+
+    // Header banner watermark for reports / slides
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, out.width, headerH - 2);
+    ctx.fillStyle = '#22d3ee';
+    ctx.fillRect(0, headerH - 2, out.width, 2);
+
+    ctx.fillStyle = '#f1f5f9';
+    ctx.font = 'bold 20px ui-sans-serif, system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText('EBU6470U · STM32F446RE 全嵌入式激光雷达迷宫导航', 20, 33);
+
+    const m = this.ui.metrics;
+    const summaryText = `模式: ${this.ui.mode.toUpperCase()}  |  起点(${this.ui.startCell.join(',')})→终点(${this.ui.goalCell.join(',')})  |  耗时 ${m.elapsedS.toFixed(1)}s  |  里程 ${m.distanceM.toFixed(2)}m  |  探索率 ${m.exploredPct.toFixed(1)}%`;
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '15px ui-monospace, Consolas, monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(summaryText, out.width - 20, 33);
+    ctx.textAlign = 'left';
+
+    let xCursor = 0;
+    for (const s of sources) {
+      ctx.drawImage(s.canvas, xCursor, headerH);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+      ctx.fillRect(xCursor + 14, headerH + 14, 250, 30);
+      ctx.fillStyle = '#67e8f9';
+      ctx.font = 'bold 14px ui-sans-serif, system-ui, sans-serif';
+      ctx.fillText(s.title, xCursor + 24, headerH + 34);
+      xCursor += s.canvas.width + gap;
+    }
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const link = document.createElement('a');
+    link.download = `EBU6470U_LiDAR_Rover_${view.toUpperCase()}_${stamp}.png`;
+    link.href = out.toDataURL('image/png');
+    link.click();
+    return true;
   }
 
   private pushLaserHits(pose: [number, number, number], rays: number[], maxRange = 3.82) {
@@ -255,8 +387,8 @@ class RoverWorldStore {
         bornMs: now,
       });
     }
-    if (this.laserHits.length > 1200) {
-      this.laserHits.splice(0, this.laserHits.length - 1200);
+    if (this.laserHits.length > 1300) {
+      this.laserHits.splice(0, this.laserHits.length - 1300);
     }
   }
 
@@ -279,13 +411,20 @@ class RoverWorldStore {
       }
       case 'maze': {
         this.mazeSegments = msg.segments || [];
+        this.mazeVersion++;
         this.clearTrailAndHits();
+        this.ui.completionSummary = null;
         this.emitUi(true);
         break;
       }
       case 'map': {
         if (typeof msg.rle === 'string') {
           decodeMapRle(msg.rle, this.mapGrid);
+          this.mapVersion++;
+          this.ui.metrics = {
+            ...this.ui.metrics,
+            exploredPct: computeArenaExploredPct(this.mapGrid),
+          };
         }
         break;
       }
@@ -311,9 +450,14 @@ class RoverWorldStore {
         break;
       }
       case 'handshake': {
-        if (msg.stage === 'waiting' && msg.step === 1 && String(msg.cmd || '').startsWith('S ')) {
-          this.clearTrailAndHits();
-          this.mapGrid.fill(0);
+        if (msg.stage === 'waiting' && msg.step === 1) {
+          const isFresh = String(msg.cmd || '').startsWith('S ');
+          this.clearTrailAndHits(true);
+          this.ui.completionSummary = null;
+          if (isFresh) {
+            this.mapGrid.fill(0);
+            this.mapVersion++;
+          }
         }
         this.updateUi({ handshake: msg });
         break;
@@ -324,8 +468,8 @@ class RoverWorldStore {
       }
       case 'replay_info': {
         if (msg.index === 0) {
-          this.trail = [];
-          this.laserHits = [];
+          this.clearTrailAndHits(true);
+          this.ui.completionSummary = null;
         }
         this.updateUi({
           replay: {
@@ -352,13 +496,21 @@ class RoverWorldStore {
         const frame = msg as RoverFrame;
         const p = frame.true_pose || frame.pose;
         if (p) {
+          if (this.lastPoseForDist) {
+            const stepD = Math.hypot(p[0] - this.lastPoseForDist[0], p[1] - this.lastPoseForDist[1]);
+            if (stepD < 0.6) {
+              this.travelAccumM += stepD;
+            } else {
+              this.trail = [];
+              this.travelAccumM = 0;
+            }
+          }
+          this.lastPoseForDist = [p[0], p[1]];
+
           const last = this.trail[this.trail.length - 1];
           if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) >= 0.025) {
-            if (last && Math.hypot(p[0] - last[0], p[1] - last[1]) > 0.9) {
-              this.trail = [];
-            }
             this.trail.push([p[0], p[1]]);
-            if (this.trail.length > 1500) this.trail.shift();
+            if (this.trail.length > 1600) this.trail.shift();
           }
         }
         if (Array.isArray(frame.rays) && frame.rays.length > 0) {
@@ -375,6 +527,51 @@ class RoverWorldStore {
           wdR: frame.wd[1],
         });
         if (this.telemetry.length > 180) this.telemetry.shift();
+
+        // Update mission KPIs
+        if (frame.run === 1 && this.legStartTimeS === null) {
+          this.legStartTimeS = frame.t;
+        }
+        const elapsed =
+          this.legStartTimeS !== null && frame.t >= this.legStartTimeS
+            ? frame.t - this.legStartTimeS
+            : frame.t;
+        const gx = frame.goal?.[0] ?? cellToWorld(this.ui.goalCell[0], this.ui.goalCell[1])[0];
+        const gy = frame.goal?.[1] ?? cellToWorld(this.ui.goalCell[0], this.ui.goalCell[1])[1];
+        const poseXY = p || frame.pose;
+        const remainM = Math.hypot(gx - poseXY[0], gy - poseXY[1]);
+        const speed = frame.vel ? Math.abs(frame.vel[0]) : Math.abs(frame.cmd[0]);
+
+        this.ui.metrics = {
+          elapsedS: Number(Math.max(0, elapsed).toFixed(2)),
+          distanceM: Number(this.travelAccumM.toFixed(2)),
+          exploredPct: this.ui.metrics.exploredPct,
+          speedMps: Number(speed.toFixed(2)),
+          goalRemainM: Number(remainM.toFixed(2)),
+          collisions: frame.collisions ?? 0,
+          replans: frame.replans ?? 0,
+        };
+
+        // Detect transition into DONE to trigger arrival summary card
+        const isNowDone = frame.state === 'DONE' && frame.run === 0;
+        if (isNowDone && this.wasRunning && this.travelAccumM > 0.12) {
+          this.ui.completionSummary = {
+            startCell: worldToCell(frame.start[0], frame.start[1]),
+            goalCell: worldToCell(gx, gy),
+            elapsedS: this.ui.metrics.elapsedS,
+            distanceM: this.ui.metrics.distanceM,
+            exploredPct: this.ui.metrics.exploredPct,
+            replans: this.ui.metrics.replans,
+            collisions: this.ui.metrics.collisions,
+            finalPose: frame.pose,
+            mode: this.ui.mode,
+          };
+          this.ui.handshake = {
+            stage: 'idle',
+            detail: `已抵达目标格 (${worldToCell(gx, gy).join(',')}) · 用时 ${this.ui.metrics.elapsedS.toFixed(1)}s`,
+          };
+        }
+        this.wasRunning = frame.run === 1;
         this.ui.latestFrame = frame;
         this.emitUi(false);
         break;

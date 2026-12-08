@@ -2,9 +2,13 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   Box,
+  Camera,
+  Columns2,
   Cpu,
   History,
   Layers,
+  Maximize2,
+  Minimize2,
   OctagonAlert,
   Pause,
   Play,
@@ -12,9 +16,11 @@ import {
   Radio,
   RefreshCw,
 } from 'lucide-react';
-import { DataSourceMode, roverStore, useRoverUi } from './store/roverStore';
+import { DataSourceMode, ViewDimensionMode, roverStore, useRoverUi } from './store/roverStore';
 import { LidarArena2D } from './components/LidarArena2D';
+import { LidarArena3D } from './components/LidarArena3D';
 import { RadarPpiScope } from './components/RadarPpiScope';
+import { StageHudOverlay } from './components/StageHudOverlay';
 import { ControlSidebar } from './components/ControlSidebar';
 import { EngineeringDrawer } from './components/EngineeringDrawer';
 
@@ -22,7 +28,7 @@ export const App: React.FC = () => {
   const ui = useRoverUi();
   const [portInput, setPortInput] = useState('COM7');
   const [baudInput, setBaudInput] = useState(9600);
-  const [threeDToast, setThreeDToast] = useState(false);
+  const [shotToast, setShotToast] = useState(false);
 
   useEffect(() => {
     roverStore.connect();
@@ -33,6 +39,9 @@ export const App: React.FC = () => {
       if (e.code === 'Space') {
         e.preventDefault();
         roverStore.send({ action: 'emergency_stop', reason: '按下空格键触发全局急停 (X)' });
+      } else if (e.code === 'KeyF' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        roverStore.updateUi({ zenMode: !roverStore.ui.zenMode });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -41,8 +50,12 @@ export const App: React.FC = () => {
 
   const switchMode = (mode: DataSourceMode) => {
     roverStore.clearTrailAndHits();
-    roverStore.updateUi({ guardAlert: null });
+    roverStore.updateUi({ guardAlert: null, completionSummary: null });
     roverStore.send({ action: 'set_mode', mode });
+  };
+
+  const switchView = (viewDimension: ViewDimensionMode) => {
+    roverStore.updateUi({ viewDimension });
   };
 
   const toggleSerial = () => {
@@ -50,6 +63,13 @@ export const App: React.FC = () => {
       roverStore.send({ action: 'disconnect_serial' });
     } else {
       roverStore.send({ action: 'connect_serial', port: portInput, baud: baudInput });
+    }
+  };
+
+  const takeScreenshot = () => {
+    if (roverStore.exportScreenshotPng()) {
+      setShotToast(true);
+      setTimeout(() => setShotToast(false), 2400);
     }
   };
 
@@ -66,19 +86,19 @@ export const App: React.FC = () => {
   return (
     <div className="w-screen h-screen flex flex-col bg-[#060a12] text-slate-100">
       {/* Top Command Header */}
-      <header className="h-14 px-4 bg-slate-950/90 border-b border-slate-800/80 flex items-center justify-between shrink-0 gap-3">
+      <header className="h-14 px-4 bg-slate-950/90 border-b border-slate-800/80 flex items-center justify-between shrink-0 gap-2.5">
         {/* Brand & Status */}
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 shrink-0">
             <Radio className="w-5 h-5 text-slate-950" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h1 className="font-bold text-sm tracking-wide text-slate-100">
+              <h1 className="font-bold text-sm tracking-wide text-slate-100 truncate">
                 EBU6470U · 全嵌入式激光雷达迷宫小车
               </h1>
               <span
-                className={`text-[10px] px-2 py-0.5 rounded-full font-mono border ${
+                className={`text-[10px] px-2 py-0.5 rounded-full font-mono border shrink-0 ${
                   frame?.state === 'DONE'
                     ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
                     : frame?.run === 1
@@ -90,28 +110,28 @@ export const App: React.FC = () => {
               </span>
             </div>
             <div className="text-[11px] text-slate-400 flex items-center gap-2">
-              <span>STM32F446RE 片上 OGM + A* 自主探索</span>
+              <span className="truncate">STM32F446RE 片上 OGM + A* 自主探索</span>
               <span>·</span>
-              <span className={ui.wsConnected ? 'text-emerald-400' : 'text-rose-400'}>
-                {ui.wsConnected ? '本地引擎已连接' : '正在连接本地引擎...'}
+              <span className={ui.wsConnected ? 'text-emerald-400 shrink-0' : 'text-rose-400 shrink-0'}>
+                {ui.wsConnected ? '本地引擎在线' : '连接中...'}
               </span>
             </div>
           </div>
         </div>
 
         {/* Mode Switcher Pill (Live / C-Sim / Replay) */}
-        <div className="flex items-center gap-1 bg-slate-900/90 border border-slate-800 p-1 rounded-xl">
+        <div className="flex items-center gap-1 bg-slate-900/90 border border-slate-800 p-1 rounded-xl shrink-0">
           {(
             [
-              ['live', '实车无线 Live', Activity, 'text-emerald-300 bg-emerald-500/20 border-emerald-500/40'],
+              ['live', '实车无线', Activity, 'text-emerald-300 bg-emerald-500/20 border-emerald-500/40'],
               ['sim', 'C 仿真 50Hz', Cpu, 'text-cyan-300 bg-cyan-500/20 border-cyan-500/40'],
-              ['replay', '实测回放 Replay', History, 'text-indigo-300 bg-indigo-500/20 border-indigo-500/40'],
+              ['replay', '实测回放', History, 'text-indigo-300 bg-indigo-500/20 border-indigo-500/40'],
             ] as const
           ).map(([m, label, Icon, activeCls]) => (
             <button
               key={m}
               onClick={() => switchMode(m)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer border ${
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer border ${
                 ui.mode === m ? activeCls : 'border-transparent text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -121,8 +141,8 @@ export const App: React.FC = () => {
           ))}
         </div>
 
-        {/* Dynamic Context Controls (Serial Picker in Live / Timeline in Replay / 2D-3D Seam) */}
-        <div className="flex items-center gap-2.5">
+        {/* Right Controls: Serial Picker, 2D/3D/Split Switcher, Screenshot, Zen Fullscreen & E-Stop */}
+        <div className="flex items-center gap-2 shrink-0">
           {ui.mode === 'live' && (
             <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-1 text-xs">
               <Plug className={`w-3.5 h-3.5 ${ui.serialConnected ? 'text-emerald-400' : 'text-slate-400'}`} />
@@ -130,7 +150,7 @@ export const App: React.FC = () => {
                 value={portInput}
                 onChange={(e) => setPortInput(e.target.value)}
                 list="com-ports-list"
-                className="w-16 bg-transparent font-mono text-slate-200 focus:outline-none"
+                className="w-14 bg-transparent font-mono text-slate-200 focus:outline-none"
                 placeholder="COM7"
               />
               <datalist id="com-ports-list">
@@ -143,14 +163,14 @@ export const App: React.FC = () => {
               <select
                 value={baudInput}
                 onChange={(e) => setBaudInput(Number(e.target.value))}
-                className="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-slate-300"
+                className="bg-slate-950 border border-slate-800 rounded px-1 py-0.5 font-mono text-[11px] text-slate-300"
               >
-                <option value={9600}>9600 蓝牙</option>
-                <option value={115200}>115200 USB</option>
+                <option value={9600}>9600</option>
+                <option value={115200}>115200</option>
               </select>
               <button
                 onClick={toggleSerial}
-                className={`px-2.5 py-0.5 rounded-lg font-semibold cursor-pointer transition ${
+                className={`px-2 py-0.5 rounded-lg font-semibold cursor-pointer transition ${
                   ui.serialConnected
                     ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                     : 'bg-emerald-500 text-slate-950'
@@ -161,42 +181,75 @@ export const App: React.FC = () => {
               <button
                 onClick={() => roverStore.send({ action: 'list_ports' })}
                 title="刷新串口列表"
-                className="p-1 text-slate-400 hover:text-slate-200 cursor-pointer"
+                className="p-0.5 text-slate-400 hover:text-slate-200 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
 
-          {/* 2D / 3D Dimension Switcher (3D architecture seam reserved) */}
-          <div className="relative flex items-center bg-slate-900 border border-slate-800 rounded-xl p-0.5 text-xs">
-            <button className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 text-cyan-300 font-semibold">
-              <Layers className="w-3.5 h-3.5" /> 2D 沙盘
-            </button>
+          {/* 2D / 3D / Split Dimension Switcher */}
+          <div className="flex items-center bg-slate-900 border border-slate-800 rounded-xl p-0.5 text-xs">
+            {(
+              [
+                ['2d', '2D', Layers],
+                ['3d', '3D', Box],
+                ['split', '2D+3D双视', Columns2],
+              ] as const
+            ).map(([v, label, Icon]) => (
+              <button
+                key={v}
+                onClick={() => switchView(v)}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                  ui.viewDimension === v
+                    ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/40 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+
+          {/* 1-Click High-Res PNG Export */}
+          <div className="relative">
             <button
-              onClick={() => {
-                setThreeDToast(true);
-                setTimeout(() => setThreeDToast(false), 2600);
-              }}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-slate-500 hover:text-slate-300 cursor-pointer"
-              title="数据总线已预留 3D 世界坐标与点云接口，下一阶段接入 Three.js"
+              onClick={takeScreenshot}
+              title="导出当前沙盘高清 PNG 截图（分屏模式下自动拼接 3D+2D 双联图）"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 cursor-pointer transition"
             >
-              <Box className="w-3.5 h-3.5" /> 3D
+              <Camera className="w-3.5 h-3.5 text-cyan-400" />
+              <span>截图</span>
             </button>
-            {threeDToast && (
-              <div className="absolute top-10 right-0 w-56 bg-slate-900 border border-cyan-500/40 text-cyan-200 text-[11px] rounded-xl px-3 py-2 shadow-2xl z-50">
-                已预留 3D 共享世界坐标与激光点云接口，可在下一阶段无缝挂载 Three.js 视图。
+            {shotToast && (
+              <div className="absolute top-10 right-0 whitespace-nowrap bg-emerald-950/95 border border-emerald-400/50 text-emerald-200 text-[11px] rounded-lg px-2.5 py-1 shadow-xl z-50">
+                已导出高清 PNG 报告图
               </div>
             )}
           </div>
 
+          {/* Zen Presentation Mode Toggle (Shortcut: F) */}
+          <button
+            onClick={() => roverStore.updateUi({ zenMode: !ui.zenMode })}
+            title="沉浸答辩大屏模式 (快捷键 F)"
+            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer transition ${
+              ui.zenMode
+                ? 'bg-indigo-500/25 border-indigo-400/50 text-indigo-200 font-semibold'
+                : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
+            }`}
+          >
+            {ui.zenMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            <span>{ui.zenMode ? '退出沉浸' : '沉浸(F)'}</span>
+          </button>
+
           {/* Global Emergency Stop Button (X / Space) */}
           <button
             onClick={() => roverStore.send({ action: 'emergency_stop', reason: '点击顶部急停按钮 (X)' })}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-bold text-xs shadow-lg shadow-rose-600/30 transition cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 active:scale-95 text-white font-bold text-xs shadow-lg shadow-rose-600/30 transition cursor-pointer"
           >
             <OctagonAlert className="w-4 h-4" />
-            <span>急停 X (空格)</span>
+            <span>急停 X</span>
           </button>
         </div>
       </header>
@@ -255,17 +308,43 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Showcase Stage + Right Control Sidebar */}
+      {/* Main Showcase Stage (2D / 3D / Split) + Optional Right Control Sidebar */}
       <div className="flex-1 flex min-h-0">
-        <main className="flex-1 relative min-w-0">
-          <LidarArena2D />
-          <RadarPpiScope />
+        <main className="flex-1 relative min-w-0 flex">
+          <StageHudOverlay />
+
+          {ui.viewDimension === '2d' && (
+            <div className="w-full h-full relative">
+              <LidarArena2D />
+              <RadarPpiScope />
+            </div>
+          )}
+
+          {ui.viewDimension === '3d' && (
+            <div className="w-full h-full relative">
+              <LidarArena3D />
+              <RadarPpiScope />
+            </div>
+          )}
+
+          {ui.viewDimension === 'split' && (
+            <div className="w-full h-full grid grid-cols-2 divide-x divide-slate-800/90">
+              <div className="relative min-w-0 h-full">
+                <LidarArena3D compact />
+              </div>
+              <div className="relative min-w-0 h-full">
+                <LidarArena2D compact />
+                <RadarPpiScope />
+              </div>
+            </div>
+          )}
         </main>
-        <ControlSidebar />
+
+        {!ui.zenMode && <ControlSidebar />}
       </div>
 
       {/* Collapsible Engineering & Acceptance Drawer */}
-      <EngineeringDrawer />
+      {!ui.zenMode && <EngineeringDrawer />}
     </div>
   );
 };
