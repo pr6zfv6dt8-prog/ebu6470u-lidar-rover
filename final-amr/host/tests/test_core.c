@@ -649,6 +649,32 @@ int main(void)
               "single unseen LiDAR ray-gap pixel on corridor centre does not cause sideways detour");
     }
 
+    /* Drift-tolerant goal snap: when cumulative drift puts a dividing wall at
+     * y=2.55 (10 cm from nominal goal (1.75, 2.45), so gd <= 12 cm), planning
+     * from inside the open doorway at (1.75, 1.95) must route directly to the
+     * clear interior of the target cell instead of leaving to explore. */
+    amr_map_reset(&map);
+    mark_free_box(&map, 1.45f, 2.05f, 1.80f, 2.50f);
+    for (int x = 0; x < AMR_MAP_W; ++x) {
+        float wx, wy;
+        amr_map_cell_to_xy(x, 0, &wx, &wy);
+        if (wx >= 1.40f && wx <= 2.10f) {
+            int cx_w, cy_w;
+            if (amr_map_xy_to_cell(wx, 2.55f, &cx_w, &cy_w)) {
+                map.lo[cy_w * AMR_MAP_W + cx_w] = AMR_LO_MAX;
+            }
+        }
+    }
+    amr_map_rebuild_distance(&map);
+    AmrPath drift_goal_path;
+    int drift_ok = amr_plan_maze_path(&map, 1.75f, 1.95f, 1.75f, 2.45f, &drift_goal_path);
+    float d_end = drift_ok
+                      ? amr_hypotf(drift_goal_path.x[drift_goal_path.count - 1] - 1.75f,
+                                   drift_goal_path.y[drift_goal_path.count - 1] - 2.45f)
+                      : 9.9f;
+    check(drift_ok && d_end < 0.25f,
+          "drifted goal near wall (gd<=12cm) snaps directly to clear interior of target cell");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

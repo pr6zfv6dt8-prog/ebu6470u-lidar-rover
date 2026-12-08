@@ -488,6 +488,45 @@ static bool plan_route(const AmrMap *map, float sx, float sy, bool has_heading, 
         return write_path(start, target, gx, gy, path);
     }
 
+    /* Drift-tolerant goal snap: only when a mapped wall actually sits within
+     * <= 16 cm of (gx, gy) (same condition as mission.c arrival) while a
+     * reachable known-free cell inside the target cell (<= 0.25 m, same side
+     * of any wall) is already open, route directly to it. */
+    if (!allow_unknown && !goal_available) {
+        uint8_t gd = amr_map_xy_dist(map, gx, gy);
+        if (gd <= 16u || gd == 255u) {
+            int gnx = target % NAV_W;
+            int gny = target / NAV_W;
+            int best_node = -1;
+            float best_d2 = 0.25f * 0.25f;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int ax = gnx + dx;
+                    int ay = gny + dy;
+                    int ai, mx, my;
+                    float wx, wy, d2;
+                    if ((unsigned)ax >= NAV_W || (unsigned)ay >= NAV_H) continue;
+                    ai = ay * NAV_W + ax;
+                    if (!(closed[ai >> 3] & (uint8_t)(1u << (ai & 7)))) continue;
+                    nav_center(ax, ay, &wx, &wy);
+                    d2 = (wx - gx) * (wx - gx) + (wy - gy) * (wy - gy);
+                    if (d2 >= best_d2 || amr_map_xy_dist(map, wx, wy) <= MIN_CLEAR_CM) continue;
+                    map_cell_of(0.5f * (wx + gx), 0.5f * (wy + gy), &mx, &my);
+                    if (!amr_map_inside(mx, my) || map->lo[my * AMR_MAP_W + mx] > AMR_LO_OCCUPIED) {
+                        continue;
+                    }
+                    best_d2 = d2;
+                    best_node = ai;
+                }
+            }
+            if (best_node >= 0) {
+                float wx, wy;
+                nav_center(best_node % NAV_W, best_node / NAV_W, &wx, &wy);
+                return write_path(start, best_node, wx, wy, path);
+            }
+        }
+    }
+
     float fx;
     float fy;
     if (explore) {
