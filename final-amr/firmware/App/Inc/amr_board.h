@@ -36,7 +36,7 @@ static inline AmrCmd amr_navigation_feedback_step(AmrCmd cmd, float measured_w, 
         float w_err = cmd.w - measured_w;
         float correction = AMR_BENCH_TRIM_RATE * cmd.v + trim;
         float v_abs = amr_absf(cmd.v);
-        float w_lim = (v_abs > 0.25f) ? 1.0f : ((v_abs > 0.05f) ? 1.45f : 1.9f);
+        float w_lim = (v_abs > 0.36f) ? 1.0f : ((v_abs > 0.05f) ? 1.65f : 2.20f);
         float raw;
         if (dt <= 0.080f) correction += 0.5f * w_err;
         raw = cmd.w + correction;
