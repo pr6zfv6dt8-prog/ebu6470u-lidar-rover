@@ -254,6 +254,21 @@ export const App: React.FC = () => {
         </div>
       </header>
 
+      {/* Passive Telemetry Silence Notice (Visual warning only - never auto-stops the autonomous rover) */}
+      {ui.mode === 'live' && ui.serialConnected && ui.telemetrySilenceS >= 3 && (
+        <div className="bg-amber-950/85 border-b border-amber-500/50 px-4 py-1 flex items-center justify-between text-xs text-amber-200 shrink-0">
+          <span>
+            <strong>蓝牙遥测静默 {ui.telemetrySilenceS.toFixed(0)} 秒</strong>（车上 STM32 仍自主运行，系统不会自动发 X 打断任务；如需停车请按空格键）
+          </span>
+          <button
+            onClick={() => roverStore.send({ action: 'raw_cmd', cmd: '?' })}
+            className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 cursor-pointer"
+          >
+            发 ? 探活
+          </button>
+        </div>
+      )}
+
       {/* Guardrail Trigger Banner */}
       {ui.guardAlert && (
         <div className="alert-glow bg-rose-950/90 border-b border-rose-500/60 px-4 py-1.5 flex items-center justify-between text-xs text-rose-200 shrink-0">

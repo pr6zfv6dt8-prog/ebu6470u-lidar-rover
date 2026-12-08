@@ -239,6 +239,11 @@ class RoverHub:
         self.map_parse_mode: Optional[str] = None  # 'MAP96' | 'MB48'
         self.live_view12: Optional[List[float]] = None
         self.latest_frame: Optional[Dict[str, Any]] = None
+        self.auto_map_on_done: bool = True
+        self.auto_map_live_poll: bool = False
+        self.last_live_telemetry_at: Optional[float] = None
+        self.last_auto_map_at: float = 0.0
+        self.telemetry_silence_s: float = 0.0
 
         # Sim engine state
         self.sim_proc: Optional[subprocess.Popen] = None
@@ -334,7 +339,10 @@ class RoverHub:
         )
         self.sim_proc = proc
         threading.Thread(target=self._sim_stdout_worker, args=(proc,), daemon=True).start()
-        await asyncio.sleep(0.08)
+        for _ in range(40):
+            if self.sim_maze_cache and self.sim_map_cache and self.latest_frame:
+                break
+            await asyncio.sleep(0.02)
 
     def _sim_stdout_worker(self, proc: subprocess.Popen) -> None:
         assert proc.stdout is not None
@@ -449,6 +457,7 @@ class RoverHub:
         result: List[Dict[str, str]] = []
         if os.name == "nt":
             result.append({"port": "BT-RFCOMM", "desc": "Rover Bluetooth RFCOMM (04:26:03:17:05:6E)"})
+        result.append({"port": "MOCK-ROVER", "desc": "虚拟实车回放 (离线测试 1Hz 平滑/拉图/看门狗)"})
         if list_ports is not None:
             for p in list_ports.comports():
                 result.append({"port": p.device, "desc": p.description or p.device})
@@ -456,6 +465,47 @@ class RoverHub:
 
     async def connect_serial(self, port: str, baud: int) -> Dict[str, Any]:
         await self.disconnect_serial()
+
+        if port.upper() == "MOCK-ROVER":
+            mock_py = Path(__file__).resolve().parent / "mock_rover.py"
+
+            def _open_mock() -> subprocess.Popen:
+                proc = subprocess.Popen(
+                    [sys.executable, str(mock_py)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+                ready = proc.stdout.readline().strip() if proc.stdout else ""
+                if ready != "MOCK_ROVER_READY":
+                    raise RuntimeError(ready or "Mock rover failed to start")
+                return proc
+
+            try:
+                self.bt_proc = await asyncio.wait_for(asyncio.to_thread(_open_mock), timeout=5.0)
+            except Exception as exc:
+                self.bt_proc = None
+                return {"ok": False, "error": f"启动虚拟小车失败: {exc}"}
+
+            self.serial_port = "MOCK-ROVER"
+            self.serial_baud = baud
+            self.serial_connected = True
+            self.start_set_since_connect = False
+            self.last_live_telemetry_at = time.time()
+            self.telemetry_silence_s = 0.0
+            self.wd_accum = [0.0, 0.0]
+            self.live_grid = ["U"] * (MAP_W * MAP_H)
+            self.live_lo = [0] * (MAP_W * MAP_H)
+            self.serial_stop_evt.clear()
+            self.serial_thread = threading.Thread(target=self._bt_reader_worker, daemon=True)
+            self.serial_thread.start()
+            await self.broadcast(self.status_snapshot())
+            return {"ok": True, "port": self.serial_port, "baud": baud}
+
         existing_com = {p.device.upper() for p in list_ports.comports()} if list_ports is not None else set()
         use_bt_bridge = (
             os.name == "nt"
@@ -513,6 +563,8 @@ class RoverHub:
             self.serial_baud = baud
             self.serial_connected = True
             self.start_set_since_connect = False
+            self.last_live_telemetry_at = time.time()
+            self.telemetry_silence_s = 0.0
             self.wd_accum = [0.0, 0.0]
             self.live_grid = ["U"] * (MAP_W * MAP_H)
             self.live_lo = [0] * (MAP_W * MAP_H)
@@ -546,6 +598,8 @@ class RoverHub:
         self.serial_baud = baud
         self.serial_connected = True
         self.start_set_since_connect = False
+        self.last_live_telemetry_at = time.time()
+        self.telemetry_silence_s = 0.0
         self.wd_accum = [0.0, 0.0]
         self.live_grid = ["U"] * (MAP_W * MAP_H)
         self.live_lo = [0] * (MAP_W * MAP_H)
@@ -723,6 +777,10 @@ class RoverHub:
         # 5) Main 1 Hz `AMR st=...` telemetry line
         amr = parse_amr_line(stripped)
         if amr is not None:
+            self.last_live_telemetry_at = time.time()
+            if self.telemetry_silence_s > 0.0:
+                self.telemetry_silence_s = 0.0
+                await self.broadcast({"type": "telemetry_silence", "silence_s": 0.0})
             self.wd_accum[0] = round(self.wd_accum[0] + amr["wd_delta"][0], 3)
             self.wd_accum[1] = round(self.wd_accum[1] + amr["wd_delta"][1], 3)
             frame = {
@@ -765,6 +823,38 @@ class RoverHub:
                 if amr["run"] == 0 and amr["state"] in ("DONE", "FAULT") and self.run_started_at:
                     self.run_started_at = None
                     self.stop_recording()
+                    if amr["state"] == "DONE" and self.auto_map_on_done and self.map_parse_mode is None:
+                        asyncio.create_task(self._auto_fetch_map_after_done())
+
+    async def _auto_fetch_map_after_done(self) -> None:
+        await asyncio.sleep(0.6)
+        if self.mode == "live" and self.serial_connected and self.map_parse_mode is None:
+            cmd = "D" if self.serial_baud >= 115200 else "B"
+            self.last_auto_map_at = time.time()
+            await self.broadcast({"type": "terminal", "dir": "tx", "line": f"{cmd} (到站自动拉图)"})
+            self._write_serial_raw(cmd)
+
+    async def live_monitor_loop(self) -> None:
+        """Passive telemetry silence indicator (never auto-sends X) + optional throttled map refresh."""
+        while True:
+            await asyncio.sleep(1.0)
+            if self.mode != "live" or not self.serial_connected:
+                continue
+            now = time.time()
+            if self.last_live_telemetry_at is not None:
+                silence = max(0.0, now - self.last_live_telemetry_at)
+                if silence >= 3.0:
+                    self.telemetry_silence_s = round(silence, 1)
+                    await self.broadcast({"type": "telemetry_silence", "silence_s": self.telemetry_silence_s})
+            if (
+                self.auto_map_live_poll
+                and self.run_started_at is not None
+                and self.map_parse_mode is None
+                and (now - self.last_auto_map_at) >= 10.0
+            ):
+                self.last_auto_map_at = now
+                await self.broadcast({"type": "terminal", "dir": "tx", "line": "B (周期自动刷墙)"})
+                self._write_serial_raw("B")
 
     def _integrate_live_rays(self, pose: List[float], rays: List[float]) -> None:
         px, py, pth = pose[0], pose[1], pose[2]
@@ -1124,6 +1214,9 @@ class RoverHub:
             "serial_port": self.serial_port,
             "serial_baud": self.serial_baud,
             "start_set_since_connect": self.start_set_since_connect,
+            "auto_map_on_done": self.auto_map_on_done,
+            "auto_map_live_poll": self.auto_map_live_poll,
+            "telemetry_silence_s": self.telemetry_silence_s,
             "sim_seed": self.sim_seed,
             "sim_speed": self.sim_speed,
             "guard": self.guard,
@@ -1148,6 +1241,7 @@ async def on_startup() -> None:
     await hub.ensure_demo_session()
     asyncio.create_task(hub.sim_loop())
     asyncio.create_task(hub.replay_loop())
+    asyncio.create_task(hub.live_monitor_loop())
 
 
 @app.get("/api/status")
@@ -1267,6 +1361,13 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 ):
                     if k in msg:
                         hub.guard[k] = msg[k]
+                await hub.broadcast(hub.status_snapshot())
+
+            elif action == "update_live_options":
+                if "auto_map_on_done" in msg:
+                    hub.auto_map_on_done = bool(msg["auto_map_on_done"])
+                if "auto_map_live_poll" in msg:
+                    hub.auto_map_live_poll = bool(msg["auto_map_live_poll"])
                 await hub.broadcast(hub.status_snapshot())
 
             elif action == "sim_seed":

@@ -178,6 +178,12 @@ class RoverWorldStore {
   private wasRunning = false;
   private legStartTimeS: number | null = null;
 
+  // 1 Hz Live-mode dead-reckoning smoothing state (zero effect on physical rover)
+  private smoothPose: [number, number, number] = [0.35, 0.35, 0];
+  private smoothInit = false;
+  private lastFrameRecvMs = 0;
+  private lastSmoothStepMs = 0;
+
   // UI reactive snapshot
   ui = {
     wsConnected: false,
@@ -189,6 +195,9 @@ class RoverWorldStore {
     serialPort: 'COM7',
     serialBaud: 9600,
     startSetSinceConnect: false,
+    autoMapOnDone: true,
+    autoMapLivePoll: false,
+    telemetrySilenceS: 0,
     ports: [] as { port: string; desc: string }[],
     sessions: [] as { name: string; size_kb: number; mtime: string }[],
     simSeed: 1,
@@ -301,11 +310,62 @@ class RoverWorldStore {
     this.trail = [];
     this.laserHits = [];
     this.telemetry = [];
+    this.smoothInit = false;
     if (resetDistance) {
       this.travelAccumM = 0;
       this.lastPoseForDist = null;
       this.legStartTimeS = null;
     }
+  }
+
+  /**
+   * Returns 60 FPS interpolated pose for Live 1 Hz telemetry (dead-reckoning between
+   * packets + gentle error correction on packet arrival). In 50 Hz Sim/Replay returns exact pose.
+   */
+  getDisplayPose(nowMs: number): [number, number, number] {
+    const f = this.ui.latestFrame;
+    if (!f) {
+      const [sx, sy] = cellToWorld(this.ui.startCell[0], this.ui.startCell[1]);
+      return [sx, sy, 0];
+    }
+    const raw: [number, number, number] = f.true_pose || f.pose;
+    if (this.ui.mode !== 'live') {
+      this.smoothPose = [raw[0], raw[1], raw[2]];
+      this.smoothInit = true;
+      return raw;
+    }
+
+    if (!this.smoothInit || Math.hypot(raw[0] - this.smoothPose[0], raw[1] - this.smoothPose[1]) > 0.75) {
+      this.smoothPose = [raw[0], raw[1], raw[2]];
+      this.smoothInit = true;
+      this.lastSmoothStepMs = nowMs;
+      return this.smoothPose;
+    }
+
+    const dt = Math.min(0.05, Math.max(0, (nowMs - this.lastSmoothStepMs) / 1000));
+    this.lastSmoothStepMs = nowMs;
+
+    // Extrapolate smoothly with last known cmd velocity for up to 1.15s after a 1 Hz packet
+    const ageS = (nowMs - this.lastFrameRecvMs) / 1000;
+    const v = f.run === 1 && ageS < 1.15 ? f.cmd[0] : 0;
+    const w = f.run === 1 && ageS < 1.15 ? f.cmd[1] : 0;
+
+    // Target pose predicted from latest authoritative packet + elapsed time
+    const predDt = f.run === 1 ? Math.min(1.15, Math.max(0, ageS)) : 0;
+    const predTh = raw[2] + w * predDt;
+    const midTh = raw[2] + 0.5 * w * predDt;
+    const targetX = raw[0] + v * Math.cos(midTh) * predDt;
+    const targetY = raw[1] + v * Math.sin(midTh) * predDt;
+
+    // Exponential convergence toward predicted pose (smoothly removes 1 Hz jumps)
+    const alpha = 1 - Math.exp(-8.5 * dt);
+    const dTh = Math.atan2(Math.sin(predTh - this.smoothPose[2]), Math.cos(predTh - this.smoothPose[2]));
+    this.smoothPose = [
+      this.smoothPose[0] + (targetX - this.smoothPose[0]) * alpha,
+      this.smoothPose[1] + (targetY - this.smoothPose[1]) * alpha,
+      Math.atan2(Math.sin(this.smoothPose[2] + dTh * alpha), Math.cos(this.smoothPose[2] + dTh * alpha)),
+    ];
+    return this.smoothPose;
   }
 
   exportScreenshotPng(): boolean {
@@ -401,12 +461,19 @@ class RoverWorldStore {
           serialPort: msg.serial_port,
           serialBaud: msg.serial_baud,
           startSetSinceConnect: msg.start_set_since_connect,
+          autoMapOnDone: msg.auto_map_on_done ?? true,
+          autoMapLivePoll: msg.auto_map_live_poll ?? false,
+          telemetrySilenceS: msg.telemetry_silence_s ?? 0,
           simSeed: msg.sim_seed,
           simSpeed: msg.sim_speed,
           guard: msg.guard,
           ports: msg.ports || [],
           sessions: msg.sessions || [],
         });
+        break;
+      }
+      case 'telemetry_silence': {
+        this.updateUi({ telemetrySilenceS: Number(msg.silence_s || 0) });
         break;
       }
       case 'maze': {
@@ -494,6 +561,10 @@ class RoverWorldStore {
       }
       case 'frame': {
         const frame = msg as RoverFrame;
+        this.lastFrameRecvMs = performance.now();
+        if (this.ui.telemetrySilenceS > 0) {
+          this.ui.telemetrySilenceS = 0;
+        }
         const p = frame.true_pose || frame.pose;
         if (p) {
           if (this.lastPoseForDist) {

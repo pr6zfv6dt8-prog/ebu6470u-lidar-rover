@@ -239,6 +239,33 @@ export const ControlSidebar: React.FC = () => {
             </label>
             <span className="font-mono text-cyan-300">±{ui.guard.max_yaw_deg}°</span>
           </div>
+
+          {ui.mode === 'live' && (
+            <div className="mt-2 pt-2 border-t border-slate-800/80 flex flex-col gap-1.5 text-[11px]">
+              <label className="flex items-center justify-between text-slate-300 cursor-pointer">
+                <span>到站自动拉图 (DONE 后发 B/D)</span>
+                <input
+                  type="checkbox"
+                  checked={ui.autoMapOnDone}
+                  onChange={(e) =>
+                    roverStore.send({ action: 'update_live_options', auto_map_on_done: e.target.checked })
+                  }
+                  className="accent-emerald-400 cursor-pointer"
+                />
+              </label>
+              <label className="flex items-center justify-between text-slate-400 cursor-pointer" title="9600波特率下每帧约占2.5s，默认关闭以免挤占遥测">
+                <span>行驶中每 10s 自动发 B 刷墙</span>
+                <input
+                  type="checkbox"
+                  checked={ui.autoMapLivePoll}
+                  onChange={(e) =>
+                    roverStore.send({ action: 'update_live_options', auto_map_live_poll: e.target.checked })
+                  }
+                  className="accent-amber-400 cursor-pointer"
+                />
+              </label>
+            </div>
+          )}
         </div>
 
         {/* 3. Streaming Telemetry Sparklines */}

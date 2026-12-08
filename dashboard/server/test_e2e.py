@@ -95,6 +95,60 @@ def main() -> None:
                         break
                 assert got_alert, "Emergency stop alert missing"
 
+                # --- Part 2: Live-mode Mock Rover regression (1Hz AMR + L36 + Auto-map on DONE + Passive Silence) ---
+                await ws.send(json.dumps({"action": "set_mode", "mode": "live"}))
+                await ws.send(json.dumps({"action": "connect_serial", "port": "MOCK-ROVER", "baud": 9600}))
+                connected = False
+                for _ in range(15):
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), 3.0))
+                    if msg.get("type") == "serial_result" and msg.get("ok"):
+                        connected = True
+                        break
+                assert connected, "MOCK-ROVER failed to connect"
+
+                await ws.send(
+                    json.dumps(
+                        {
+                            "action": "dispatch_mission",
+                            "sx": 0.35,
+                            "sy": 0.35,
+                            "gx": 1.05,
+                            "gy": 0.35,
+                            "retain_map": False,
+                        }
+                    )
+                )
+                got_l36 = False
+                got_done = False
+                got_auto_map = False
+                t_live = time.time()
+                while time.time() - t_live < 9.0 and not (got_l36 and got_done and got_auto_map):
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), 3.0))
+                    if msg["type"] == "lidar36" and len(msg.get("rays", [])) == 36:
+                        got_l36 = True
+                    elif msg["type"] == "frame" and msg.get("state") == "DONE":
+                        got_done = True
+                    elif msg["type"] == "map" and got_done and int(msg.get("occ", 0)) > 80:
+                        got_auto_map = True
+                assert got_l36 and got_done and got_auto_map, (got_l36, got_done, got_auto_map)
+
+                # Verify passive telemetry silence warning NEVER auto-sends X / guard_alert
+                await ws.send(json.dumps({"action": "raw_cmd", "cmd": "SILENCE 4.5"}))
+                got_silence = False
+                unexpected_stop = False
+                t_sil = time.time()
+                while time.time() - t_sil < 5.2 and not got_silence:
+                    try:
+                        msg = json.loads(await asyncio.wait_for(ws.recv(), 1.5))
+                    except asyncio.TimeoutError:
+                        continue
+                    if msg["type"] == "telemetry_silence" and float(msg.get("silence_s", 0)) >= 3.0:
+                        got_silence = True
+                    elif msg["type"] == "guard_alert":
+                        unexpected_stop = True
+                assert got_silence and not unexpected_stop, (got_silence, unexpected_stop)
+                await ws.send(json.dumps({"action": "disconnect_serial"}))
+
         asyncio.run(ws_flow())
         print("E2E_ALL_CHECKS_PASSED")
     finally:

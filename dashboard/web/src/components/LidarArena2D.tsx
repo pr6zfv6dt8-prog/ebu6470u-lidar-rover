@@ -220,7 +220,7 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
       }
 
       // 5. Real-Time LiDAR Scan Cone, Laser Beams & Afterglow Point Cloud
-      const activePose = frame ? frame.true_pose || frame.pose : cellToWorld(state.startCell[0], state.startCell[1]).concat([0]) as [number, number, number];
+      const activePose = roverStore.getDisplayPose(now);
       const [rx, ry, rth] = activePose;
       const [rpx, rpy] = toPx(rx, ry);
 

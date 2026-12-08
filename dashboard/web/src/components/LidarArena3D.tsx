@@ -935,10 +935,7 @@ export const LidarArena3D: React.FC<{ compact?: boolean }> = ({ compact = false 
       }
 
       // 3. Update Multi-Part Rover Pose, Wheel Spokes & Turret Spin
-      const defaultStart = cellToWorld(state.startCell[0], state.startCell[1]);
-      const activePose: [number, number, number] = frame
-        ? frame.true_pose || frame.pose
-        : [defaultStart[0], defaultStart[1], 0];
+      const activePose = roverStore.getDisplayPose(now);
       const [rx, ry, rth] = activePose;
 
       rover.root.position.set(rx, 0, -ry);
