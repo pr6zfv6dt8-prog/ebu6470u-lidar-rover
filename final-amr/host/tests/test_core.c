@@ -415,6 +415,36 @@ int main(void)
     check(ok && path.count > 1 && path.x[path.count - 1] > 1.60f,
           "reverse flood-fill avoids walled-off false-close frontier and routes around wall");
 
+    /* Safe path[0] skip after replan: when direct segment to path[1] is clear,
+     * mission starts at path_idx=1 so it never spins to chase its own cell centre. */
+    amr_mission_init(&mission, &(AmrPose){1.05f, 1.05f, 0.0f}, &(AmrPose){2.05f, 1.05f, 0.0f});
+    mark_free_box(&mission.map, 0.60f, 2.40f, 0.60f, 1.50f);
+    mission.map_updates = 15;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(mission.path.count > 1 && mission.path_idx == 1,
+          "replan skips path[0] when segment to path[1] is clear");
+
+    /* Turning defers periodic replan on a clear path, while replan_now still fires. */
+    amr_mission_init(&mission, &(AmrPose){1.05f, 1.05f, 0.0f}, &(AmrPose){2.45f, 2.45f, 0.0f});
+    mark_free_box(&mission.map, 0.60f, 2.10f, 0.60f, 1.50f);
+    mission.map_updates = 15;
+    mission.path.count = 4;
+    mission.path.x[0] = 1.05f; mission.path.y[0] = 1.05f;
+    mission.path.x[1] = 1.35f; mission.path.y[1] = 1.05f;
+    mission.path.x[2] = 1.65f; mission.path.y[2] = 1.05f;
+    mission.path.x[3] = 2.00f; mission.path.y[3] = 1.05f;
+    mission.path_idx = 1;
+    mission.replan_now = false;
+    mission.last_cmd = (AmrCmd){ 0.25f, 1.0f };
+    mission.replan_timer = 3.5f;
+    uint16_t repl_turn_before = mission.replans;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    int deferred_while_turning = (mission.replans == repl_turn_before);
+    mission.replan_now = true;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(deferred_while_turning && mission.replans == repl_turn_before + 1,
+          "turning defers periodic replan while replan_now still triggers immediately");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

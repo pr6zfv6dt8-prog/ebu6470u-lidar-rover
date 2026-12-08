@@ -83,43 +83,59 @@ def encode_grid_rle(grid: List[str]) -> str:
     return "".join(out)
 
 
+_CACHED_SIM_EXE: Optional[Path] = None
+_CACHED_SIM_MTIME: float = 0.0
+
+
 def ensure_sim_binary() -> Path:
-    """Compile sim_stream if missing or older than its C sources."""
+    """Compile sim_stream if missing or older than its C sources (safe even if locked on Windows)."""
+    global _CACHED_SIM_EXE, _CACHED_SIM_MTIME
     watched = [
         SIM_SRC,
         REPO_ROOT / "final-amr/firmware/App/Src/mission.c",
         REPO_ROOT / "final-amr/firmware/App/Src/astar.c",
         REPO_ROOT / "final-amr/firmware/App/Src/ogm.c",
     ]
-    need_build = not SIM_EXE.exists()
+    latest_src_mtime = max((p.stat().st_mtime for p in watched if p.exists()), default=0.0)
+    if _CACHED_SIM_EXE is not None and _CACHED_SIM_EXE.exists() and _CACHED_SIM_MTIME >= latest_src_mtime:
+        return _CACHED_SIM_EXE
+    need_build = not SIM_EXE.exists() or SIM_EXE.stat().st_mtime < latest_src_mtime
     if not need_build:
-        exe_mtime = SIM_EXE.stat().st_mtime
-        need_build = any(p.exists() and p.stat().st_mtime > exe_mtime for p in watched)
-    if need_build:
-        rel_exe = os.path.relpath(SIM_EXE, REPO_ROOT)
-        rel_src = os.path.relpath(SIM_SRC, REPO_ROOT)
-        cmd = [
-            "gcc",
-            "-O2",
-            "-Ifinal-amr/firmware/App/Inc",
-            "-Ifinal-amr/host/sim",
-            rel_src,
-            "final-amr/host/sim/sim.c",
-            "final-amr/firmware/App/Src/mission.c",
-            "final-amr/firmware/App/Src/astar.c",
-            "final-amr/firmware/App/Src/ogm.c",
-            "final-amr/firmware/App/Src/icp.c",
-            "final-amr/firmware/App/Src/dwa.c",
-            "-lm",
-            "-o",
-            rel_exe,
-        ]
+        _CACHED_SIM_EXE = SIM_EXE
+        _CACHED_SIM_MTIME = SIM_EXE.stat().st_mtime
+        return SIM_EXE
+    tmp_exe = SIM_EXE.with_name(f"sim_stream_{os.getpid()}.exe" if os.name == "nt" else "sim_stream.tmp")
+    rel_exe = os.path.relpath(tmp_exe, REPO_ROOT)
+    rel_src = os.path.relpath(SIM_SRC, REPO_ROOT)
+    cmd = [
+        "gcc",
+        "-O2",
+        "-Ifinal-amr/firmware/App/Inc",
+        "-Ifinal-amr/host/sim",
+        rel_src,
+        "final-amr/host/sim/sim.c",
+        "final-amr/firmware/App/Src/mission.c",
+        "final-amr/firmware/App/Src/astar.c",
+        "final-amr/firmware/App/Src/ogm.c",
+        "final-amr/firmware/App/Src/icp.c",
+        "final-amr/firmware/App/Src/dwa.c",
+        "-lm",
+        "-o",
+        rel_exe,
+    ]
+    try:
+        subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
         try:
-            subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
-        except subprocess.CalledProcessError:
-            if not SIM_EXE.exists():
-                raise
-    return SIM_EXE
+            os.replace(tmp_exe, SIM_EXE)
+            _CACHED_SIM_EXE = SIM_EXE
+        except OSError:
+            _CACHED_SIM_EXE = tmp_exe
+        _CACHED_SIM_MTIME = _CACHED_SIM_EXE.stat().st_mtime
+        return _CACHED_SIM_EXE
+    except subprocess.CalledProcessError:
+        if SIM_EXE.exists():
+            return SIM_EXE
+        raise
 
 
 def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:

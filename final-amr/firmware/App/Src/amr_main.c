@@ -458,7 +458,8 @@ static void navigation_service(bool planning)
     if (planning) {
         if (forward_clear() && mission.dbg_front > 0.40f &&
             nav_cmd.v > 0.05f && amr_absf(nav_cmd.w) < 0.65f) {
-            if (nav_cmd.v > 0.26f) nav_cmd.v = 0.26f;
+            float cap = (mission.dbg_front > 0.52f) ? 0.34f : 0.26f;
+            if (nav_cmd.v > cap) nav_cmd.v = cap;
             nav_cmd.w = amr_clampf(nav_cmd.w, -0.35f, 0.35f);
             navigation_paused = false;
         } else {
@@ -716,125 +717,8 @@ static void bench_turn(float degrees)
 
 static void bench_course(float metres, float degrees)
 {
-    float target = amr_absf(metres);
-    float sign = (metres < 0.0f) ? -1.0f : 1.0f;
-    float speed = AMR_BENCH_SPEED_MPS;
-    float start_theta = imu_theta;
-    float heading_i = AMR_BENCH_TRIM_RATE * speed;
-    float travelled = 0.0f;
-    float limit = 0.25f * speed / (0.5f * AMR_WHEEL_BASE_M);
-    uint32_t started_at = HAL_GetTick();
-    uint32_t last_tick = started_at;
-    int32_t left_counts, right_counts;
-
-    while (travelled < target) {
-        uint32_t tick = HAL_GetTick();
-        float dl, dr, dt, err, w, left, right;
-
-        if (amr_estop_latched() || (tick - started_at) > 12000u) {
-            amr_motor_hold();
-            return;
-        }
-        amr_wdg_kick();
-        amr_lidar_poll(lidar_point, NULL);
-        map_tick();
-        imu_step();
-        amr_motor_read(&left_counts, &right_counts);
-        dl = (float)left_counts / AMR_LEFT_COUNTS_PER_M;
-        dr = (float)right_counts / AMR_RIGHT_COUNTS_PER_M;
-        travelled += 0.5f * (dl + dr) * sign;
-        {
-            float stp = 0.5f * (dl + dr) * sign;
-
-            odom_pose.x += stp * cosf(odom_pose.theta);
-            odom_pose.y += stp * sinf(odom_pose.theta);
-        }
-        dt = (tick - last_tick) / 1000.0f;
-        last_tick = tick;
-        if (dt < 0.005f) dt = 0.005f;
-        if (dt > 0.060f) dt = 0.060f;
-
-        err = amr_wrap_pi(start_theta - imu_theta);
-        heading_i += AMR_BENCH_HEADING_I * err * dt;
-        if (heading_i > limit) heading_i = limit;
-        if (heading_i < -limit) heading_i = -limit;
-        w = AMR_BENCH_HEADING_GAIN * err + heading_i;
-        if (w > limit) w = limit;
-        if (w < -limit) w = -limit;
-        left = sign * speed - w * AMR_WHEEL_BASE_M * 0.5f;
-        right = sign * speed + w * AMR_WHEEL_BASE_M * 0.5f;
-        amr_motor_set(left, right, dl / dt, dr / dt);
-        HAL_Delay(10);
-    }
-
-    {
-        float ttarget = amr_absf(degrees) * 0.01745329f * AMR_BENCH_TURN_SCALE;
-        float dir = (degrees < 0.0f) ? -1.0f : 1.0f;
-        float tspeed = AMR_BENCH_TURN_SPEED_MPS;
-        float w_base = tspeed / AMR_BENCH_TURN_RADIUS_M;
-        float turn_start = imu_theta;
-        float theta_prev = imu_theta;
-        float w_trim = 0.0f;
-        float turned = 0.0f;
-        uint32_t t0 = HAL_GetTick();
-
-        while (amr_absf(degrees) > 0.1f) {
-            uint32_t tick = HAL_GetTick();
-            float dl, dr, dt, remain, w, w_meas, taper, left, right, theta_now;
-
-            if (amr_estop_latched() || (tick - t0) > 8000u) break;
-            amr_wdg_kick();
-            amr_lidar_poll(lidar_point, NULL);
-            map_tick();
-            imu_step();
-            theta_now = imu_theta;
-            amr_motor_read(&left_counts, &right_counts);
-            dl = (float)left_counts / AMR_LEFT_COUNTS_PER_M;
-            dr = (float)right_counts / AMR_RIGHT_COUNTS_PER_M;
-            dt = (tick - last_tick) / 1000.0f;
-            last_tick = tick;
-            if (dt < 0.005f) dt = 0.005f;
-            if (dt > 0.200f) dt = 0.200f;
-            {
-                float dth = amr_wrap_pi(theta_now - theta_prev);
-
-                odom_pose.theta = amr_wrap_pi(odom_pose.theta + dth);
-                w_meas = dth / dt;
-                theta_prev = theta_now;
-            }
-
-            turned = amr_wrap_pi(theta_now - turn_start);
-            remain = ttarget - dir * turned;
-            if (remain <= AMR_BENCH_TURN_TOL) break;
-
-            taper = remain / 0.15f;
-            if (taper > 1.0f) taper = 1.0f;
-            w = dir * w_base;
-            if ((tick - t0) > 250u && dt < 0.080f) {
-                w_trim += AMR_BENCH_TURN_RATE_GAIN * (w * taper - w_meas) * dt;
-                if (w_trim > 0.40f) w_trim = 0.40f;
-                if (w_trim < -0.40f) w_trim = -0.40f;
-            }
-            w += w_trim;
-            if (dir > 0.0f && w < 0.05f) w = 0.05f;
-            if (dir < 0.0f && w > -0.05f) w = -0.05f;
-            w *= taper;
-            if (w > w_base * 2.0f) w = w_base * 2.0f;
-            if (w < -w_base * 2.0f) w = -w_base * 2.0f;
-            left = tspeed - w * AMR_WHEEL_BASE_M * 0.5f;
-            right = tspeed + w * AMR_WHEEL_BASE_M * 0.5f;
-            if (left < 0.0f) left = 0.0f;
-            if (right < 0.0f) right = 0.0f;
-            amr_motor_set(left, right, dl / dt, dr / dt);
-            HAL_Delay(10);
-        }
-        amr_motor_hold();
-        amr_vcp_printf("COURSE m=%.2f deg=%.0f got=%.1f t=%lu t2=%lu wt=%.2f pose=%.2f,%.2f,%.0f\r\n",
-                       metres, degrees, turned * 57.2958f,
-                       (unsigned long)(HAL_GetTick() - started_at),
-                       (unsigned long)(HAL_GetTick() - t0), w_trim, odom_pose.x, odom_pose.y,
-                       odom_pose.theta * 57.2958f);
-    }
+    if (amr_absf(metres) > 0.01f) bench_drive(metres);
+    if (!amr_estop_latched() && amr_absf(degrees) > 0.1f) bench_turn(degrees);
 }
 
 static void bench_view(void)

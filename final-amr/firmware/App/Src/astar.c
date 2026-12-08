@@ -384,13 +384,19 @@ static float frontier_path_m(float x, float y, const void *context)
     }
     if (ctx->has_heading && first_dir[node] < 8u) {
         float turn = amr_absf(amr_wrap_pi(dir_ang[first_dir[node]] - ctx->heading));
-        /* Strongly penalise 180-degree U-turns while keeping 90-degree doorways
-         * toward the goal attractive so the rover does not overshoot side entries. */
-        d += (turn > 1.80f) ? 0.85f : (0.12f * turn);
+        /* Strongly penalise U-turns and rear-quarter detours while keeping
+         * forward-quarter doorways attractive. */
+        if (turn > 1.80f) {
+            d += 0.85f;
+        } else if (turn > 1.25f) {
+            d += 0.35f;
+        } else {
+            d += 0.12f * turn;
+        }
     }
-    if (ctx->has_prev && amr_hypotf(x - ctx->prev_x, y - ctx->prev_y) < 0.45f) {
-        /* Mild hysteresis keeps the rover committed to its active frontier. */
-        d -= 0.25f;
+    if (ctx->has_prev && amr_hypotf(x - ctx->prev_x, y - ctx->prev_y) < 0.55f) {
+        /* Hysteresis keeps the rover committed to its active frontier through turns. */
+        d -= 0.40f;
         if (d < 0.05f) d = 0.05f;
     }
     return d;

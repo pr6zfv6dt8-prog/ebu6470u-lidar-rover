@@ -186,33 +186,38 @@ uint8_t amr_map_xy_dist(const AmrMap *map, float x, float y)
 
 void amr_map_rebuild_distance(AmrMap *map)
 {
+    /* Arena spans cells [13..82]; sweeping [7..88] preserves >= 30 cm clearance
+     * propagation around outer walls while cutting chamfer work by ~27%. */
+    const int lo_b = 7;
+    const int hi_b = AMR_MAP_W - 8;
+
     for (int i = 0; i < MAP_N; ++i) {
         map->dist[i] = (map->lo[i] > AMR_LO_OCCUPIED) ? 0 : FAR_CM;
     }
 
-    for (int y = 0; y < AMR_MAP_H; ++y) {
+    for (int y = lo_b; y <= hi_b; ++y) {
         amr_service_work(false);
-        for (int x = 0; x < AMR_MAP_W; ++x) {
+        for (int x = lo_b; x <= hi_b; ++x) {
             int i = idx_of(x, y);
             int d = map->dist[i];
-            if (x > 0) {
+            if (x > lo_b) {
                 int v = (int)map->dist[i - 1] + 5;
                 if (v < d) {
                     d = v;
                 }
             }
-            if (y > 0) {
+            if (y > lo_b) {
                 int v = (int)map->dist[i - AMR_MAP_W] + 5;
                 if (v < d) {
                     d = v;
                 }
-                if (x > 0) {
+                if (x > lo_b) {
                     v = (int)map->dist[i - AMR_MAP_W - 1] + 7;
                     if (v < d) {
                         d = v;
                     }
                 }
-                if (x + 1 < AMR_MAP_W) {
+                if (x < hi_b) {
                     v = (int)map->dist[i - AMR_MAP_W + 1] + 7;
                     if (v < d) {
                         d = v;
@@ -223,29 +228,29 @@ void amr_map_rebuild_distance(AmrMap *map)
         }
     }
 
-    for (int y = AMR_MAP_H - 1; y >= 0; --y) {
+    for (int y = hi_b; y >= lo_b; --y) {
         amr_service_work(false);
-        for (int x = AMR_MAP_W - 1; x >= 0; --x) {
+        for (int x = hi_b; x >= lo_b; --x) {
             int i = idx_of(x, y);
             int d = map->dist[i];
-            if (x + 1 < AMR_MAP_W) {
+            if (x < hi_b) {
                 int v = (int)map->dist[i + 1] + 5;
                 if (v < d) {
                     d = v;
                 }
             }
-            if (y + 1 < AMR_MAP_H) {
+            if (y < hi_b) {
                 int v = (int)map->dist[i + AMR_MAP_W] + 5;
                 if (v < d) {
                     d = v;
                 }
-                if (x + 1 < AMR_MAP_W) {
+                if (x < hi_b) {
                     v = (int)map->dist[i + AMR_MAP_W + 1] + 7;
                     if (v < d) {
                         d = v;
                     }
                 }
-                if (x > 0) {
+                if (x > lo_b) {
                     v = (int)map->dist[i + AMR_MAP_W - 1] + 7;
                     if (v < d) {
                         d = v;
@@ -351,13 +356,17 @@ static bool frontier_search(const AmrMap *map, float from_x, float from_y,
     float best_score = -1.0f;
     bool found = false;
 
-    for (int start = 0; start < MAP_N; ++start) {
-        if ((start % AMR_MAP_W) == 0) amr_service_work(false);
+    const int left_b = (int)(-AMR_MAP_OX / AMR_MAP_RES + 0.5f);
+    const int bottom_b = (int)(-AMR_MAP_OY / AMR_MAP_RES + 0.5f);
+    const int cells_b = (int)(AMR_ARENA_SIZE_M / AMR_MAP_RES + 0.5f);
+
+    for (int sy = bottom_b; sy < bottom_b + cells_b; ++sy) {
+        amr_service_work(false);
+        for (int sx = left_b; sx < left_b + cells_b; ++sx) {
+        int start = sy * AMR_MAP_W + sx;
         if (visited[start >> 3] & (uint8_t)(1u << (start & 7))) {
             continue;
         }
-        int sx = start % AMR_MAP_W;
-        int sy = start / AMR_MAP_W;
         if (!cell_frontier(map, sx, sy)) {
             continue;
         }
@@ -451,6 +460,7 @@ static bool frontier_search(const AmrMap *map, float from_x, float from_y,
             *out_x = cx_w;
             *out_y = cy_w;
             found = true;
+        }
         }
     }
     return found;
