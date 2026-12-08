@@ -65,16 +65,16 @@ static bool front_obstacle_seen;
 static bool forward_clear(void)
 {
     /* Keep obstacle hold crisp while tolerating brief LiDAR sweep jitter. */
-    const uint32_t sample_window_ms = 320u;
-    const uint32_t obstacle_window_ms = 180u;
+    const int32_t sample_window_ms = 320;
+    const int32_t obstacle_window_ms = 180;
     uint32_t now = HAL_GetTick();
-    return front_sample_seen && (uint32_t)(now - front_sample_at) < sample_window_ms &&
-           (!front_obstacle_seen || (uint32_t)(now - front_obstacle_at) >= obstacle_window_ms);
+    return front_sample_seen && (int32_t)(now - front_sample_at) < sample_window_ms &&
+           (!front_obstacle_seen || (int32_t)(now - front_obstacle_at) >= obstacle_window_ms);
 }
 
 static const AmrClearance *recent_sweep(uint32_t now)
 {
-    return sweep_available && (uint32_t)(now - sweep_completed_at) < 400u ? &completed_sweep : NULL;
+    return sweep_available && (int32_t)(now - sweep_completed_at) < 400 ? &completed_sweep : NULL;
 }
 
 static void keep_closer(float *dst, float src)
@@ -437,7 +437,7 @@ static void service_sensors(uint32_t now)
         imu_step();
     }
     amr_lidar_poll(lidar_point, NULL);
-    drive_sample(now);
+    drive_sample(HAL_GetTick());
 }
 
 static void navigation_service(bool planning)
