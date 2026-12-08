@@ -5,6 +5,35 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Threading;
+
+public static class StdinPump {
+    public static readonly ConcurrentQueue<string> Queue = new ConcurrentQueue<string>();
+    public static volatile bool Eof = false;
+    public static void Start() {
+        var t = new Thread(() => {
+            try {
+                using (var sr = new StreamReader(Console.OpenStandardInput(), System.Text.Encoding.UTF8)) {
+                    string line;
+                    while ((line = sr.ReadLine()) != null) {
+                        Queue.Enqueue(line);
+                    }
+                }
+            } catch {
+            } finally {
+                Eof = true;
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+}
+"@
+
 $asTaskOp = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
     $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
@@ -59,27 +88,26 @@ $w = [Windows.Storage.Streams.DataWriter].GetConstructor(@($outType)).Invoke(@($
 $r = [Windows.Storage.Streams.DataReader].GetConstructor(@($inType)).Invoke(@($sock.InputStream))
 $r.InputStreamOptions = [Windows.Storage.Streams.InputStreamOptions]::Partial
 
+[StdinPump]::Start()
 [Console]::Out.WriteLine("BT_BRIDGE_READY")
 [Console]::Out.Flush()
 
-$stdin = [Console]::In
-$stdinTask = $stdin.ReadLineAsync()
 $loadMethod = $asTaskOp.MakeGenericMethod([uint32])
 $readTask = $loadMethod.Invoke($null, @($r.LoadAsync(512)))
 $buf = ""
 
 try {
     while ($true) {
-        if ($stdinTask.IsCompleted) {
-            $cmdLine = $stdinTask.Result
-            if ($null -eq $cmdLine) { break }
+        $cmdLine = $null
+        while ([StdinPump]::Queue.TryDequeue([ref]$cmdLine)) {
             $trimmed = $cmdLine.Trim()
             if ($trimmed.Length -gt 0) {
-                $w.WriteString($trimmed + "`r`n")
+                $null = $w.WriteString($trimmed + "`r`n")
                 $null = AwaitOp ($w.StoreAsync()) ([uint32]) 5000
             }
-            $stdinTask = $stdin.ReadLineAsync()
         }
+        if ([StdinPump]::Eof) { break }
+
         if ($readTask.IsCompleted) {
             if ($readTask.IsFaulted -or $readTask.IsCanceled) { break }
             $cnt = $readTask.Result
