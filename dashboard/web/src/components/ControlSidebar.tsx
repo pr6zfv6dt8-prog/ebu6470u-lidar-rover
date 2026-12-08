@@ -5,9 +5,11 @@ import { TelemetryCharts } from './TelemetryCharts';
 
 const CLASSIC_PRESETS: { label: string; start: [number, number]; goal: [number, number]; desc: string }[] = [
   { label: '对角探索 (4,0)→(0,4)', start: [4, 0], goal: [0, 4], desc: '5×5 全场对角未知建图验收路线' },
-  { label: '死胡同绕行 (0,1)→(2,3)', start: [0, 1], goal: [2, 3], desc: '含死胡同 180° 掉头与多弯走廊' },
+  { label: '死胡同绕行 (0,1)→(2,3)', start: [0, 1], goal: [2, 3], desc: '含死胡同与多弯走廊（经典验收）' },
+  { label: '隔墙绕行 (1,3)→(2,3)', start: [1, 3], goal: [2, 3], desc: '一墙之隔绕行 10 格，考验反向 Flood-Fill' },
+  { label: '反斜对角 (0,0)→(4,4)', start: [0, 0], goal: [4, 4], desc: '左上至右下穿越西侧未知深水区' },
   { label: '相邻格直行 (4,0)→(4,1)', start: [4, 0], goal: [4, 1], desc: 'L1 70cm 短段航向闭环基准测试' },
-  { label: '中轴穿行 (4,2)→(0,2)', start: [4, 2], goal: [0, 2], desc: '中路纵深探索测试' },
+  { label: '中轴穿行 (4,2)→(0,2)', start: [4, 2], goal: [0, 2], desc: '中路纵深多岔口探索测试' },
 ];
 
 export const ControlSidebar: React.FC = () => {
@@ -110,21 +112,83 @@ export const ControlSidebar: React.FC = () => {
 
           <div className="grid grid-cols-2 gap-2 mb-3">
             <div className="bg-slate-950/80 border border-emerald-500/30 rounded-xl px-2.5 py-1.5">
-              <div className="text-[10px] text-emerald-400 font-medium">起点 START (S)</div>
-              <div className="font-mono font-bold text-sm text-slate-100">
-                格 ({ui.startCell[0]},{ui.startCell[1]})
+              <div className="flex items-center justify-between text-[10px] text-emerald-400 font-medium mb-1">
+                <span>起点 START (S)</span>
+                <span className="font-mono text-slate-400">
+                  {sx.toFixed(2)},{sy.toFixed(2)}
+                </span>
               </div>
-              <div className="font-mono text-[11px] text-slate-400">
-                {sx.toFixed(2)}, {sy.toFixed(2)} m
+              <div className="flex items-center gap-1 font-mono text-xs text-slate-100">
+                <span className="text-[10px] text-slate-400">行</span>
+                <select
+                  aria-label="起点行"
+                  value={ui.startCell[0]}
+                  onChange={(e) =>
+                    roverStore.updateUi({ startCell: [Number(e.target.value), ui.startCell[1]] })
+                  }
+                  className="bg-slate-900 border border-emerald-500/40 rounded px-1 py-0.5 font-bold text-emerald-200 focus:outline-none cursor-pointer"
+                >
+                  {[0, 1, 2, 3, 4].map((r) => (
+                    <option key={r} className="bg-slate-900" value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[10px] text-slate-400 ml-0.5">列</span>
+                <select
+                  aria-label="起点列"
+                  value={ui.startCell[1]}
+                  onChange={(e) =>
+                    roverStore.updateUi({ startCell: [ui.startCell[0], Number(e.target.value)] })
+                  }
+                  className="bg-slate-900 border border-emerald-500/40 rounded px-1 py-0.5 font-bold text-emerald-200 focus:outline-none cursor-pointer"
+                >
+                  {[0, 1, 2, 3, 4].map((c) => (
+                    <option key={c} className="bg-slate-900" value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
             <div className="bg-slate-950/80 border border-amber-500/30 rounded-xl px-2.5 py-1.5">
-              <div className="text-[10px] text-amber-400 font-medium">终点 GOAL (E)</div>
-              <div className="font-mono font-bold text-sm text-slate-100">
-                格 ({ui.goalCell[0]},{ui.goalCell[1]})
+              <div className="flex items-center justify-between text-[10px] text-amber-400 font-medium mb-1">
+                <span>终点 GOAL (E)</span>
+                <span className="font-mono text-slate-400">
+                  {gx.toFixed(2)},{gy.toFixed(2)}
+                </span>
               </div>
-              <div className="font-mono text-[11px] text-slate-400">
-                {gx.toFixed(2)}, {gy.toFixed(2)} m
+              <div className="flex items-center gap-1 font-mono text-xs text-slate-100">
+                <span className="text-[10px] text-slate-400">行</span>
+                <select
+                  aria-label="终点行"
+                  value={ui.goalCell[0]}
+                  onChange={(e) =>
+                    roverStore.updateUi({ goalCell: [Number(e.target.value), ui.goalCell[1]] })
+                  }
+                  className="bg-slate-900 border border-amber-500/40 rounded px-1 py-0.5 font-bold text-amber-200 focus:outline-none cursor-pointer"
+                >
+                  {[0, 1, 2, 3, 4].map((r) => (
+                    <option key={r} className="bg-slate-900" value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[10px] text-slate-400 ml-0.5">列</span>
+                <select
+                  aria-label="终点列"
+                  value={ui.goalCell[1]}
+                  onChange={(e) =>
+                    roverStore.updateUi({ goalCell: [ui.goalCell[0], Number(e.target.value)] })
+                  }
+                  className="bg-slate-900 border border-amber-500/40 rounded px-1 py-0.5 font-bold text-amber-200 focus:outline-none cursor-pointer"
+                >
+                  {[0, 1, 2, 3, 4].map((c) => (
+                    <option key={c} className="bg-slate-900" value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           </div>
