@@ -367,9 +367,10 @@ static float frontier_path_m(float x, float y, const void *context)
     if (node < 0 || node == ctx->start || !(closed[node >> 3] & (uint8_t)(1u << (node & 7)))) {
         return -1.0f;
     }
-    /* Pure geometric path distance avoids inflating open straight corridors
-     * whose wall-distance map happens to quantise 5 cm closer to a wall. */
-    d = (float)geo_g[node] * (NAV_RES / 10.0f);
+    /* Weighted frontier cost (0.45 * geo_g + 1.35 * flood_goal): avoids penalising
+     * long straight goal-ward corridors whose LiDAR frontier sits 2 m ahead,
+     * preventing unnecessary detours into short nearby side dead-ends. */
+    d = 0.45f * (float)geo_g[node] * (NAV_RES / 10.0f);
     if (ctx->has_flood) {
         if (goal_flood[node] == INF_G) {
             /* Frontier lies inside a pocket sealed off from the goal by mapped walls. */
@@ -378,7 +379,7 @@ static float frontier_path_m(float x, float y, const void *context)
             float flood_m = (float)goal_flood[node] * NAV_RES;
             float euclid_m = amr_hypotf(x - ctx->gx, y - ctx->gy);
             if (flood_m > euclid_m) {
-                d += 1.1f * (flood_m - euclid_m);
+                d += 1.35f * (flood_m - euclid_m);
             }
         }
     }

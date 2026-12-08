@@ -354,8 +354,12 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
             reactive_replan = true;
         } else if (!reaches_goal && !pivoting &&
                    !(turning && active_clear && end_remain >= 0.30f)) {
-            if (m->replan_timer >= 1.50f &&
-                (!endpoint_has_unknown(m) || (m->path.count >= 5u && end_remain < 0.35f))) {
+            if (m->replan_timer >= 1.00f && !endpoint_has_unknown(m)) {
+                /* Active frontier is already fully mapped (e.g. a dead-end pocket
+                 * just closed off ahead): bail out immediately instead of driving
+                 * deeper into it. */
+                reactive_replan = true;
+            } else if (m->replan_timer >= 1.50f && m->path.count >= 5u && end_remain < 0.35f) {
                 reactive_replan = true;
             } else if (m->replan_timer >= 1.50f && goal_known_free(m, target_x, target_y)) {
                 reactive_replan = true;
