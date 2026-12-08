@@ -59,6 +59,7 @@ typedef struct {
     uint16_t map_updates;
     uint16_t replans;
     bool exit_reached;
+    bool auto_return;
     bool replan_now;
 } AmrMission;
 

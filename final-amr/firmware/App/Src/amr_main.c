@@ -579,6 +579,7 @@ static void control_step(float dt)
 
     nav_cmd = cmd;
     if (mission.state == AMR_STATE_DONE || mission.state == AMR_STATE_FAULT) {
+        started = false;
         nav_cmd = (AmrCmd){ 0.0f, 0.0f };
         nav_yaw_trim = 0.0f;
         amr_motor_hold();
@@ -1208,8 +1209,8 @@ int main(void)
             static uint32_t rays_due;
             if (sweep_available && bt_map_row < 0 && dump_row < 0 &&
                 (int32_t)(now - rays_due) >= 0) {
-                rays_due = now + 280u;
-                if (amr_bt_tx_free() > 160u) {
+                rays_due = now + 650u;
+                if (amr_bt_tx_free() > 400u) {
                     static const char hex[] = "0123456789abcdef";
                     char lbuf[80];
                     int p = 0;

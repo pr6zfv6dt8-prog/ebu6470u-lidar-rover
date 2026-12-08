@@ -445,6 +445,29 @@ int main(void)
     check(deferred_while_turning && mission.replans == repl_turn_before + 1,
           "turning defers periodic replan while replan_now still triggers immediately");
 
+    /* Native firmware round-trip: fresh mission transitions TO_EXIT -> RETURN -> DONE
+     * without clearing the map; retargeting after arrival runs single-leg only. */
+    amr_mission_init(&mission, &(AmrPose){1.05f, 3.15f, 0.0f}, &(AmrPose){2.45f, 1.75f, 0.0f});
+    mission.map.lo[20 * AMR_MAP_W + 20] = AMR_LO_MAX;
+    mission.pose = (AmrPose){2.45f, 1.75f, 0.0f};
+    mission.odom = mission.pose;
+    mission.last_odom = mission.pose;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    int entered_return = (mission.state == AMR_STATE_RETURN && mission.exit_reached &&
+                          mission.replan_now && mission.map.lo[20 * AMR_MAP_W + 20] == AMR_LO_MAX);
+    mission.pose = (AmrPose){1.05f, 3.15f, 3.14f};
+    mission.odom = mission.pose;
+    mission.last_odom = mission.pose;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    int finished_return = (mission.state == AMR_STATE_DONE);
+    amr_mission_set_goal(&mission, 2.45f, 1.75f);
+    mission.pose = (AmrPose){2.45f, 1.75f, 0.0f};
+    mission.odom = mission.pose;
+    mission.last_odom = mission.pose;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(entered_return && finished_return && mission.state == AMR_STATE_DONE,
+          "native round-trip transitions TO_EXIT->RETURN->DONE and manual retarget ends on DONE");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

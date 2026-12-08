@@ -228,7 +228,7 @@ class RoverHub:
         # Auto-stop safety guardrail
         self.guard: Dict[str, Any] = {
             "enabled": True,
-            "timeout_s": 45.0,
+            "timeout_s": 90.0,
             "min_front_m": 0.14,
             "stop_on_fault": True,
             "yaw_limit_enabled": False,
@@ -263,6 +263,8 @@ class RoverHub:
         self.live_seen_active: bool = False
         self.last_live_telemetry_at: Optional[float] = None
         self.last_auto_map_at: float = 0.0
+        self.last_bt_reconnect_at: float = 0.0
+        self.bt_reconnecting: bool = False
         self.telemetry_silence_s: float = 0.0
 
         # Sim engine state
@@ -414,6 +416,19 @@ class RoverHub:
             self.sim_running = bool(msg.get("run") == 1)
             self.latest_frame = msg
             if self.mode == "sim":
+                if msg.get("state") == "RETURN" and self.leg_label != "return":
+                    self.leg_label = "return"
+                    self.pending_return_xy = None
+                    await self.broadcast(self.status_snapshot())
+                    await self.broadcast(
+                        {
+                            "type": "handshake",
+                            "stage": "running",
+                            "detail": f"去程已到站，固件已自动切入保留地图返程 (RETURN → {self.start_xy[0]:.2f}, {self.start_xy[1]:.2f})",
+                        }
+                    )
+                if msg.get("state") == "RETURN":
+                    msg["goal"] = self.start_xy
                 await self.broadcast(msg, record=self.sim_running)
                 await self._check_guardrail(msg)
                 if not self.sim_running and self.run_started_at is not None:
@@ -824,7 +839,7 @@ class RoverHub:
                 "state": amr["state"],
                 "run": amr["run"],
                 "pose": amr["pose"],
-                "goal": self.goal_xy,
+                "goal": self.start_xy if amr["state"] == "RETURN" else self.goal_xy,
                 "start": self.start_xy,
                 "cmd": amr["cmd"],
                 "front": amr["front"],
@@ -855,6 +870,18 @@ class RoverHub:
                 await self.broadcast(frame, record=bool(self.run_started_at is not None or amr["run"] == 1))
                 await self._check_guardrail(frame)
                 if self.run_started_at is not None:
+                    if amr["state"] == "RETURN" and self.leg_label != "return":
+                        self.leg_label = "return"
+                        self.pending_return_xy = None
+                        self.live_seen_active = True
+                        await self.broadcast(self.status_snapshot())
+                        await self.broadcast(
+                            {
+                                "type": "handshake",
+                                "stage": "running",
+                                "detail": f"去程已到站，小车已自动切入保留地图返程 (RETURN → {self.start_xy[0]:.2f}, {self.start_xy[1]:.2f})",
+                            }
+                        )
                     if amr["run"] == 1 and amr["state"] not in ("DONE", "FAULT"):
                         self.live_seen_active = True
                     settled_done = self.live_seen_active or (time.time() - self.run_started_at) > 2.5
@@ -918,8 +945,48 @@ class RoverHub:
             await self.broadcast({"type": "terminal", "dir": "tx", "line": f"{cmd} (到站自动拉图)"})
             self._write_serial_raw(cmd)
 
+    async def _reconnect_bt_preserve_state(self) -> None:
+        if self.bt_reconnecting:
+            return
+        self.bt_reconnecting = True
+        self.last_bt_reconnect_at = time.time()
+        saved_port = self.serial_port
+        saved_baud = self.serial_baud
+        saved_run_started = self.run_started_at
+        saved_leg = self.leg_label
+        saved_pending_ret = self.pending_return_xy
+        saved_live_active = self.live_seen_active
+        saved_start_set = self.start_set_since_connect
+        saved_grid = list(self.live_grid)
+        saved_lo = list(self.live_lo)
+        saved_wd = list(self.wd_accum)
+        try:
+            await self.broadcast(
+                {"type": "terminal", "dir": "tx", "line": f"[BT-AUTO] 遥测静默 {self.telemetry_silence_s:.1f}s，正在自动重连 {saved_port}..."}
+            )
+            res = await self.connect_serial(saved_port, saved_baud)
+            self.run_started_at = saved_run_started
+            self.leg_label = saved_leg
+            self.pending_return_xy = saved_pending_ret
+            self.live_seen_active = saved_live_active
+            self.start_set_since_connect = saved_start_set
+            self.live_grid = saved_grid
+            self.live_lo = saved_lo
+            self.wd_accum = saved_wd
+            if res.get("ok"):
+                await self.broadcast(
+                    {"type": "terminal", "dir": "rx", "line": f"[BT-AUTO] 自动重连成功 ({res.get('port')})，继续接收遥测"}
+                )
+            else:
+                await self.broadcast(
+                    {"type": "terminal", "dir": "rx", "line": f"[BT-AUTO] 重连暂未成功: {res.get('error')}"}
+                )
+            await self.broadcast(self.status_snapshot())
+        finally:
+            self.bt_reconnecting = False
+
     async def live_monitor_loop(self) -> None:
-        """Passive telemetry silence indicator (never auto-sends X) + optional throttled map refresh."""
+        """Passive telemetry silence indicator + BT-RFCOMM auto-reconnect on prolonged silence."""
         while True:
             await asyncio.sleep(1.0)
             if self.mode != "live" or not self.serial_connected:
@@ -930,6 +997,13 @@ class RoverHub:
                 if silence >= 3.0:
                     self.telemetry_silence_s = round(silence, 1)
                     await self.broadcast({"type": "telemetry_silence", "silence_s": self.telemetry_silence_s})
+                if (
+                    silence >= 8.0
+                    and self.serial_port.startswith("BT:")
+                    and not self.bt_reconnecting
+                    and (now - self.last_bt_reconnect_at) >= 15.0
+                ):
+                    asyncio.create_task(self._reconnect_bt_preserve_state())
             if (
                 self.auto_map_live_poll
                 and self.run_started_at is not None
@@ -1107,6 +1181,18 @@ class RoverHub:
                     }
                 )
                 ok = await self.send_command_wait_ack(cmd, ack, timeout=5.0)
+                if not ok and self.mode == "live":
+                    await self.broadcast(
+                        {
+                            "type": "handshake",
+                            "stage": "waiting",
+                            "step": idx + 1,
+                            "total": len(steps),
+                            "cmd": cmd,
+                            "detail": f"`{cmd}` 回显超时，正在自动重试一次...",
+                        }
+                    )
+                    ok = await self.send_command_wait_ack(cmd, ack, timeout=5.0)
                 if not ok:
                     self.pending_return_xy = None
                     self.leg_label = "idle"

@@ -23,11 +23,13 @@ void amr_mission_init(AmrMission *m, const AmrPose *start, const AmrPose *goal)
     m->odom = *start;
     m->last_odom = *start;
     m->state = AMR_STATE_TO_EXIT;
+    m->auto_return = true;
     m->replan_now = true;
 }
 
 void amr_mission_set_goal(AmrMission *m, float x, float y)
 {
+    bool retarget_after_run = (m->exit_reached || m->t > 0.01f);
     m->goal = (AmrPose){ x, y, 0.0f };
     m->state = AMR_STATE_TO_EXIT;
     m->path.count = 0;
@@ -41,6 +43,7 @@ void amr_mission_set_goal(AmrMission *m, float x, float y)
     m->exit_time = 0.0f;
     m->return_time = 0.0f;
     m->exit_reached = false;
+    m->auto_return = !retarget_after_run;
     m->replan_now = true;
 }
 
@@ -255,15 +258,26 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     m->dbg_left = left;
     m->dbg_right = right;
 
-    /* Arrival checks. Reaching the exit ends the run: driving back to the start
-     * only burns the time budget and drags the map away from the exit. */
+    /* Arrival checks. Fresh runs automatically transition into AMR_STATE_RETURN
+     * with the full occupancy map preserved so return begins immediately even if
+     * Bluetooth is momentarily silent behind maze walls. */
     if (m->state == AMR_STATE_TO_EXIT &&
         dist_pose(m->pose.x, m->pose.y, m->goal.x, m->goal.y) < AMR_GOAL_TOL_M) {
         m->exit_reached = true;
         m->exit_time = m->t;
         m->return_time = 0.0f;
-        m->state = AMR_STATE_DONE;
         m->path.count = 0;
+        m->path_idx = 0;
+        m->replan_timer = 0.0f;
+        m->no_path_timer = 0.0f;
+        m->stuck_timer = 0.0f;
+        m->block_timer = 0.0f;
+        if (m->auto_return) {
+            m->state = AMR_STATE_RETURN;
+            m->replan_now = true;
+        } else {
+            m->state = AMR_STATE_DONE;
+        }
         m->last_cmd = cmd;
         return cmd;
     }
@@ -271,6 +285,8 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
         dist_pose(m->pose.x, m->pose.y, m->start.x, m->start.y) < AMR_GOAL_TOL_M) {
         m->return_time = m->t - m->exit_time;
         m->state = AMR_STATE_DONE;
+        m->path.count = 0;
+        m->last_cmd = cmd;
         return cmd;
     }
     if (m->state == AMR_STATE_FAULT || m->state == AMR_STATE_DONE) {
