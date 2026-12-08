@@ -8,3 +8,4 @@ desktop_app.log
 sessions/*.jsonl
 !sessions/showcase_diagonal_roundtrip_5x5.jsonl
 !sessions/20261208_175944_live_fresh.jsonl
+!sessions/20261208_184025_live_roundtrip.jsonl
