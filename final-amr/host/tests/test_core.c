@@ -547,6 +547,25 @@ int main(void)
     check(door_ok && door_path.count > 1 && door_path.y[door_path.count - 1] < 2.95f,
           "90-degree goal-ward doorway beats straight pocket despite previous hysteresis");
 
+    /* Long-route odometry drift arrival: rover inside goal cell at 0.25 m from
+     * nominal centre whose mapped centre is now wall-occluded (dist <= 16 cm)
+     * triggers arrival cleanly instead of leaving the cell to explore. */
+    amr_mission_init(&mission, &(AmrPose){3.15f, 3.15f, -1.57f}, &(AmrPose){0.35f, 0.35f, 0.0f});
+    mission.map_updates = 20;
+    {
+        int gx_c, gy_c;
+        if (amr_map_xy_to_cell(0.35f, 0.35f, &gx_c, &gy_c)) {
+            mission.map.lo[gy_c * AMR_MAP_W + gx_c] = AMR_LO_MAX;
+        }
+        amr_map_rebuild_distance(&mission.map);
+    }
+    mission.pose = (AmrPose){0.45f, 0.57f, -2.40f}; /* 0.242 m from (0.35, 0.35) */
+    mission.odom = mission.pose;
+    mission.last_odom = mission.pose;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(mission.state == AMR_STATE_RETURN && mission.exit_reached,
+          "wall-occluded goal centre accepts arrival inside target cell under odometry drift");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

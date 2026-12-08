@@ -287,34 +287,47 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
 
     /* Arrival checks. Fresh runs automatically transition into AMR_STATE_RETURN
      * with the full occupancy map preserved so return begins immediately even if
-     * Bluetooth is momentarily silent behind maze walls. */
-    if (m->state == AMR_STATE_TO_EXIT &&
-        dist_pose(m->pose.x, m->pose.y, m->goal.x, m->goal.y) < AMR_GOAL_TOL_M) {
-        m->exit_reached = true;
-        m->exit_time = m->t;
-        m->return_time = 0.0f;
-        m->path.count = 0;
-        m->path_idx = 0;
-        m->replan_timer = 0.0f;
-        m->no_path_timer = 0.0f;
-        m->stuck_timer = 0.0f;
-        m->block_timer = 0.0f;
-        if (m->auto_return) {
-            m->state = AMR_STATE_RETURN;
-            m->replan_now = true;
-        } else {
-            m->state = AMR_STATE_DONE;
+     * Bluetooth is momentarily silent behind maze walls. If cumulative odometry
+     * drift shifts the mapped target cell centre into a wall boundary (<= 16 cm),
+     * accept arrival within 0.28 m (still strictly inside the 0.70 m target cell,
+     * since the wrong side of any dividing wall is >= 0.45 m away). */
+    {
+        float d_goal = dist_pose(m->pose.x, m->pose.y, m->goal.x, m->goal.y);
+        uint8_t g_dist = amr_map_xy_dist(&m->map, m->goal.x, m->goal.y);
+        bool goal_reached = (d_goal < AMR_GOAL_TOL_M) ||
+                            (d_goal < 0.28f && m->map_updates >= 10u &&
+                             (g_dist <= 16u || g_dist == 255u));
+        if (m->state == AMR_STATE_TO_EXIT && goal_reached) {
+            m->exit_reached = true;
+            m->exit_time = m->t;
+            m->return_time = 0.0f;
+            m->path.count = 0;
+            m->path_idx = 0;
+            m->replan_timer = 0.0f;
+            m->no_path_timer = 0.0f;
+            m->stuck_timer = 0.0f;
+            m->block_timer = 0.0f;
+            if (m->auto_return) {
+                m->state = AMR_STATE_RETURN;
+                m->replan_now = true;
+            } else {
+                m->state = AMR_STATE_DONE;
+            }
+            m->last_cmd = cmd;
+            return cmd;
         }
-        m->last_cmd = cmd;
-        return cmd;
-    }
-    if (m->state == AMR_STATE_RETURN &&
-        dist_pose(m->pose.x, m->pose.y, m->start.x, m->start.y) < AMR_GOAL_TOL_M) {
-        m->return_time = m->t - m->exit_time;
-        m->state = AMR_STATE_DONE;
-        m->path.count = 0;
-        m->last_cmd = cmd;
-        return cmd;
+        float d_start = dist_pose(m->pose.x, m->pose.y, m->start.x, m->start.y);
+        uint8_t s_dist = amr_map_xy_dist(&m->map, m->start.x, m->start.y);
+        bool start_reached = (d_start < AMR_GOAL_TOL_M) ||
+                             (d_start < 0.28f && m->map_updates >= 10u &&
+                              (s_dist <= 16u || s_dist == 255u));
+        if (m->state == AMR_STATE_RETURN && start_reached) {
+            m->return_time = m->t - m->exit_time;
+            m->state = AMR_STATE_DONE;
+            m->path.count = 0;
+            m->last_cmd = cmd;
+            return cmd;
+        }
     }
     if (m->state == AMR_STATE_FAULT || m->state == AMR_STATE_DONE) {
         return cmd;
