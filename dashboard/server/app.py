@@ -221,9 +221,11 @@ class RoverHub:
         }
         self.run_started_at: Optional[float] = None
 
-        # Live serial state
+        # Live serial / BT-RFCOMM state
         self.ser: Optional[Any] = None
-        self.serial_port: str = "COM7"
+        self.bt_proc: Optional[subprocess.Popen] = None
+        self.bt_write_lock = threading.Lock()
+        self.serial_port: str = "BT-RFCOMM"
         self.serial_baud: int = 9600
         self.serial_connected: bool = False
         self.serial_thread: Optional[threading.Thread] = None
@@ -233,6 +235,7 @@ class RoverHub:
         self.seq_task: Optional[asyncio.Task] = None
         self.wd_accum: List[float] = [0.0, 0.0]
         self.live_grid: List[str] = ["U"] * (MAP_W * MAP_H)
+        self.live_lo: List[int] = [0] * (MAP_W * MAP_H)
         self.map_parse_mode: Optional[str] = None  # 'MAP96' | 'MB48'
         self.live_view12: Optional[List[float]] = None
         self.latest_frame: Optional[Dict[str, Any]] = None
@@ -440,18 +443,85 @@ class RoverHub:
         await self.broadcast({"type": "reference_path", "points": self.reference_path})
         return self.reference_path
 
-    # ------------------- Live Serial Management -------------------
+    # ------------------- Live Serial / BT-RFCOMM Management -------------------
 
     def list_serial_ports(self) -> List[Dict[str, str]]:
-        if list_ports is None:
-            return []
-        result = []
-        for p in list_ports.comports():
-            result.append({"port": p.device, "desc": p.description or p.device})
+        result: List[Dict[str, str]] = []
+        if os.name == "nt":
+            result.append({"port": "BT-RFCOMM", "desc": "Rover Bluetooth RFCOMM (04:26:03:17:05:6E)"})
+        if list_ports is not None:
+            for p in list_ports.comports():
+                result.append({"port": p.device, "desc": p.description or p.device})
         return result
 
     async def connect_serial(self, port: str, baud: int) -> Dict[str, Any]:
         await self.disconnect_serial()
+        existing_com = {p.device.upper() for p in list_ports.comports()} if list_ports is not None else set()
+        use_bt_bridge = (
+            os.name == "nt"
+            and (
+                port.upper().startswith("BT")
+                or (port.upper() == "COM7" and "COM7" not in existing_com)
+            )
+        )
+
+        if use_bt_bridge:
+            bridge_ps1 = Path(__file__).resolve().parent / "bt_rfcomm_bridge.ps1"
+            addr = "04260317056E"
+            if ":" in port:
+                cand = port.split(":", 1)[1].replace(":", "").strip()
+                if len(cand) == 12:
+                    addr = cand
+
+            def _open_bt() -> subprocess.Popen:
+                proc = subprocess.Popen(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(bridge_ps1),
+                        "-AddressHex",
+                        addr,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+                ready = proc.stdout.readline().strip() if proc.stdout else ""
+                if ready != "BT_BRIDGE_READY":
+                    err = proc.stderr.read().strip() if proc.stderr else ""
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    raise RuntimeError(err or ready or "BT RFCOMM handshake failed")
+                return proc
+
+            try:
+                self.bt_proc = await asyncio.wait_for(asyncio.to_thread(_open_bt), timeout=25.0)
+            except Exception as exc:
+                self.bt_proc = None
+                return {"ok": False, "error": f"打开蓝牙 RFCOMM ({addr}) 失败: {exc}"}
+
+            self.serial_port = f"BT:{addr}"
+            self.serial_baud = baud
+            self.serial_connected = True
+            self.start_set_since_connect = False
+            self.wd_accum = [0.0, 0.0]
+            self.live_grid = ["U"] * (MAP_W * MAP_H)
+            self.live_lo = [0] * (MAP_W * MAP_H)
+            self.serial_stop_evt.clear()
+            self.serial_thread = threading.Thread(target=self._bt_reader_worker, daemon=True)
+            self.serial_thread.start()
+            await self.broadcast(self.status_snapshot())
+            return {"ok": True, "port": self.serial_port, "baud": baud}
+
         if serial is None:
             return {"ok": False, "error": "pyserial 未安装"}
 
@@ -478,6 +548,7 @@ class RoverHub:
         self.start_set_since_connect = False
         self.wd_accum = [0.0, 0.0]
         self.live_grid = ["U"] * (MAP_W * MAP_H)
+        self.live_lo = [0] * (MAP_W * MAP_H)
         self.serial_stop_evt.clear()
         self.serial_thread = threading.Thread(target=self._serial_reader_worker, daemon=True)
         self.serial_thread.start()
@@ -486,6 +557,21 @@ class RoverHub:
 
     async def disconnect_serial(self) -> None:
         self.serial_stop_evt.set()
+        if self.bt_proc is not None:
+            try:
+                if self.bt_proc.stdin:
+                    self.bt_proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.bt_proc.terminate()
+                self.bt_proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self.bt_proc.kill()
+                except Exception:
+                    pass
+            self.bt_proc = None
         if self.ser is not None:
             try:
                 self.ser.close()
@@ -496,7 +582,17 @@ class RoverHub:
         await self.broadcast(self.status_snapshot())
 
     def _write_serial_raw(self, cmd: str) -> bool:
-        if not self.ser or not self.serial_connected:
+        if not self.serial_connected:
+            return False
+        if self.bt_proc is not None and self.bt_proc.stdin is not None:
+            try:
+                with self.bt_write_lock:
+                    self.bt_proc.stdin.write(cmd.strip() + "\n")
+                    self.bt_proc.stdin.flush()
+                return True
+            except Exception:
+                return False
+        if not self.ser:
             return False
         try:
             self.ser.write((cmd.strip() + "\n").encode("ascii", errors="ignore"))
@@ -504,6 +600,24 @@ class RoverHub:
             return True
         except Exception:
             return False
+
+    def _bt_reader_worker(self) -> None:
+        proc = self.bt_proc
+        while not self.serial_stop_evt.is_set() and proc is not None and proc.stdout is not None:
+            try:
+                line = proc.stdout.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            clean = line.strip("\r\n")
+            if not clean.strip():
+                continue
+            if self.loop:
+                asyncio.run_coroutine_threadsafe(self._on_serial_line(clean), self.loop)
+        self.serial_connected = False
+        if self.loop:
+            asyncio.run_coroutine_threadsafe(self.broadcast(self.status_snapshot()), self.loop)
 
     def _serial_reader_worker(self) -> None:
         buf = ""
@@ -535,6 +649,9 @@ class RoverHub:
             evt = {"type": "lidar36", "rays": l_rays}
             if self.mode == "live":
                 await self.broadcast(evt, record=True)
+                if self.latest_frame and "pose" in self.latest_frame:
+                    self._integrate_live_rays(self.latest_frame["pose"], l_rays)
+                    await self._emit_live_map()
             return
 
         # 2) Map headers & progressive rows (`MAP 96 96 ...` or `MB 48 ...`)
@@ -585,6 +702,7 @@ class RoverHub:
                 self.start_set_since_connect = True
                 self.wd_accum = [0.0, 0.0]
                 self.live_grid = ["U"] * (MAP_W * MAP_H)
+                self.live_lo = [0] * (MAP_W * MAP_H)
                 await self._emit_live_map()
             if self.expected_ack_prefix and stripped.startswith(self.expected_ack_prefix):
                 if self.last_ack_event:
@@ -647,6 +765,38 @@ class RoverHub:
                 if amr["run"] == 0 and amr["state"] in ("DONE", "FAULT") and self.run_started_at:
                     self.run_started_at = None
                     self.stop_recording()
+
+    def _integrate_live_rays(self, pose: List[float], rays: List[float]) -> None:
+        px, py, pth = pose[0], pose[1], pose[2]
+        n = len(rays)
+        if n <= 0:
+            return
+        for i, r in enumerate(rays):
+            if r < 0.10 or r > 3.94:
+                continue
+            ang = pth + (i * math.tau) / n
+            ca = math.cos(ang)
+            sa = math.sin(ang)
+            hit = r < 3.85
+            free_end = min(r - 0.04, 3.80)
+            t = 0.0
+            while t < free_end:
+                cx = int(math.floor((px + ca * t - MAP_OX) / MAP_RES))
+                cy = int(math.floor((py + sa * t - MAP_OY) / MAP_RES))
+                if 0 <= cx < MAP_W and 0 <= cy < MAP_H:
+                    idx = cy * MAP_W + cx
+                    v = max(-40, self.live_lo[idx] - 2)
+                    self.live_lo[idx] = v
+                    self.live_grid[idx] = "O" if v > 8 else ("F" if v < -3 else "U")
+                t += 0.045
+            if hit:
+                cx = int(math.floor((px + ca * r - MAP_OX) / MAP_RES))
+                cy = int(math.floor((py + sa * r - MAP_OY) / MAP_RES))
+                if 0 <= cx < MAP_W and 0 <= cy < MAP_H:
+                    idx = cy * MAP_W + cx
+                    v = min(60, self.live_lo[idx] + 12)
+                    self.live_lo[idx] = v
+                    self.live_grid[idx] = "O" if v > 8 else ("F" if v < -3 else "U")
 
     async def _emit_live_map(self) -> None:
         occ = sum(1 for c in self.live_grid if c == "O")

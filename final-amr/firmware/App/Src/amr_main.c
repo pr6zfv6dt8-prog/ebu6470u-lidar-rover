@@ -49,6 +49,8 @@ static AmrMission mission;
 static volatile float scan_range[SCAN_BINS];
 static AmrClearance sweep_in_progress;
 static AmrClearance completed_sweep;
+static float sweep_rays36[36];
+static float done_rays36[36];
 static uint32_t sweep_started_at;
 static uint32_t sweep_completed_at;
 static uint16_t previous_scan_angle;
@@ -262,10 +264,12 @@ static void lidar_point(const LidarPoint *point, void *context)
     if ((uint32_t)point->angle_q6 + 180u * 64u < previous_scan_angle) {
         if (sweep_started && sweep_has_return && (uint32_t)(now - sweep_started_at) <= 350u) {
             completed_sweep = sweep_in_progress;
+            memcpy(done_rays36, sweep_rays36, sizeof(done_rays36));
             sweep_completed_at = now;
             sweep_available = true;
         }
         memset(&sweep_in_progress, 0, sizeof(sweep_in_progress));
+        memset(sweep_rays36, 0, sizeof(sweep_rays36));
         sweep_has_return = false;
         sweep_started_at = now;
         sweep_started = true;
@@ -298,6 +302,12 @@ static void lidar_point(const LidarPoint *point, void *context)
     if (index >= SCAN_BINS) index = SCAN_BINS - 1;
     if (range > AMR_LIDAR_MAX_M) range = AMR_LIDAR_MAX_M;
     if (sweep_started) {
+        float ccw_deg = 360.0f - degrees;
+        int b36;
+        if (ccw_deg >= 360.0f) ccw_deg -= 360.0f;
+        b36 = (int)((ccw_deg + 5.0f) * 0.1f);
+        if (b36 < 0 || b36 >= 36) b36 = 0;
+        keep_closer(&sweep_rays36[b36], range);
         amr_clearance_observe(&sweep_in_progress, -degrees * 0.017453293f, range);
         sweep_has_return = true;
     }
@@ -1302,6 +1312,37 @@ int main(void)
         if ((int32_t)(now - report_due) >= 0) {
             report_due += REPORT_MS;
             report();
+        }
+
+        {
+            static uint32_t rays_due;
+            if (sweep_available && bt_map_row < 0 && dump_row < 0 &&
+                (int32_t)(now - rays_due) >= 0) {
+                rays_due = now + 280u;
+                if (amr_bt_tx_free() > 160u) {
+                    static const char hex[] = "0123456789abcdef";
+                    char lbuf[80];
+                    int p = 0;
+                    lbuf[p++] = 'L';
+                    lbuf[p++] = ' ';
+                    for (int k = 0; k < 36; ++k) {
+                        float r = done_rays36[k];
+                        unsigned v = 255u;
+                        if (r > 0.01f && r < 3.95f) {
+                            int q = (int)(r * (254.0f / 3.95f) + 0.5f);
+                            if (q < 0) q = 0;
+                            if (q > 254) q = 254;
+                            v = (unsigned)q;
+                        }
+                        lbuf[p++] = hex[(v >> 4) & 15u];
+                        lbuf[p++] = hex[v & 15u];
+                    }
+                    lbuf[p++] = '\r';
+                    lbuf[p++] = '\n';
+                    lbuf[p] = 0;
+                    amr_bt_write_async(lbuf);
+                }
+            }
         }
 
         if ((int32_t)(now - oled_due) >= 0) {

@@ -1,6 +1,6 @@
 # EBU6470U 全嵌入式 LiDAR 小车 · 交接文档（2026-12-07）
 
-最新完整接手说明见根目录 `EBU6470U_交接_2026-12-07_最新.txt`。`b3f1d44` 实测 `(0,1) → (2,3)` 抵达 `st=DONE (2.40,1.81)`，并通过新接通的 `sk` 计数器**彻底抓出了全天“一卡一卡、速度起不来”的真正根因**：`service_sensors(now)` 在 `imu_step()` 之前取 `now`，`amr_lidar_poll()` 里 `lidar_point()` 写入更晚的 `sweep_completed_at = now + 1..2 ms`，随后 `drive_sample(now)` 用无符号 `(uint32_t)(now - sweep_completed_at) < 400u` 下溢成 `4.29e9 ms`，导致**每秒无故急刹 `amr_motor_hold()` 并清零轮速 PI 与软启动 3~10 次**（`sk=3..10`，`rb=0`）。现已改为有符号 `int32_t` 时差并在 `service_sensors()` 末传入最新 `HAL_GetTick()`（Keil 30,704 B 编译通过，**待烧录与实车验证**）。
+最新完整接手说明见根目录 `EBU6470U_交接_2026-12-07_最新.txt`。针对实测卡顿、开局掉头绕远与前端实时建图接入三项问题，已完成合并修复：1) 修复 `recent_sweep()` 无符号时差下溢根因（彻底消除每秒 3~10 次误刹车 `sk=3..10`）；2) `ogm.c` 前沿评分改为 `(8 + min(count, 6)) / (0.5 + d + 1.0*dg)`，消除开局背离终点 180° 掉头；3) `amr_main.c` 新增 3.5 Hz 非阻塞 36 束实时激光帧 `L <72 hex>`，`dashboard/server/` 接入 Windows WinRT 蓝牙 RFCOMM 桥接与实时射线占据建图（37/37 单测、1200 组零碰撞仿真、Keil 31,028 B 编译、`test_e2e.py` 全通过，**待烧录与实车验证**）。
 
 ## 2026-12-07 后续联调更新
 
@@ -92,7 +92,12 @@
       - `b3f1d44` 实测 `(0,1) → (2,3)`：静止 `V` 确认 `front=1.00、left=0.30、right=0.36 m`、`gz=0.00`、`fs=0x00`。逐条发 `S 1.05 3.15` → `E 2.45 1.75` → `G`。全程 `fs=0x00`、无复位、`rb=0`，56 s 抵达 `st=DONE (2.40,1.81,-0.83)`（距目标 7.8 cm，`front=0.26、left=0.41、right=0.25`）。
       - 终极根因实锤：尽管雷达每秒稳定 10 圈、`gaps=0` 且超时放宽到了 400 ms，遥测仍**每秒打印 `sk=2..10`**（甚至到站静止时仍 `sk=4`）。逐行核对 [amr_main.c](file:///f:/小车/ebu6470u-lidar-rover/final-amr/firmware/App/Src/amr_main.c) 发现：`service_sensors(now)` 在 `imu_step()`（软 I2C 耗时 1~2 ms）之前取 `now`，随后的 `amr_lidar_poll()` 在 `lidar_point()` 内重新取 `HAL_GetTick()` 把 `sweep_completed_at` 设为 `now + 1..2 ms`，再调用 `drive_sample(now)` 时 `(uint32_t)(now - sweep_completed_at)` **下溢为 `4,294,967,295 ms >= 400u`**！只要一圈雷达恰在 `imu_step()` 后的同一拍完成，就会每秒 **3~10 次**无故执行 `amr_motor_hold()`、清零轮速 PI 积分与 `nav_v_ramp`，这正是全天小车一直“一卡一卡、加速起不来”的真正源头。
       - 修复内容（[amr_main.c](file:///f:/小车/ebu6470u-lidar-rover/final-amr/firmware/App/Src/amr_main.c)）：`recent_sweep()` 与 `forward_clear()` 改用有符号 `int32_t` 时差比较；`service_sensors()` 在 `amr_lidar_poll()` 之后改为调用 `drive_sample(HAL_GetTick())`。
-      - 检查结果：37/37 桌面单测 PASS，1,200 组仿真未变（1,170/1,200、0 碰撞）；Keil ARMCC 5.06 编译 0 错误 0 警告，`Code=28792、RO=1524、RW=388、ZI=48868`（**30,704 B**，余量 2,064 B，`HASH_MISMATCH=0`）。**尚未烧录与实车验证。**
+      - 检查结果：37/37 桌面单测 PASS，1,200 组仿真未变（1,170/1,200、0 碰撞）；Keil ARMCC 5.06 编译 0 错误 0 警告，`Code=28792、RO=1524、RW=388、ZI=48868`（**30,704 B**，余量 2,064 B，`HASH_MISMATCH=0`）。
+  17. **2026-12-08 开局防掉头前沿评分 + 36 束实时激光帧 `L` + 2D/3D 前端蓝牙直连与实时建图接入（全部离线检查通过，待烧录与实车验证）**：
+      - 开局防掉头（[ogm.c](file:///f:/小车/ebu6470u-lidar-rover/final-amr/firmware/App/Src/ogm.c)）：`b3f1d44` 实测 `(0,1)→(2,3)` 起步时因后方 `(0,0)` 敞口前沿格数多于前方走廊且 `dg` 权重仅 0.8，导致开局原地 180° 掉头绕远。现改为 `eff_count = 8 + min(count, 6)` 且目标距离权重提高至 `1.0 * dg`（削弱格数倍率、优先朝目标方向探索）。
+      - 36 束实时激光流（[amr_main.c](file:///f:/小车/ebu6470u-lidar-rover/final-amr/firmware/App/Src/amr_main.c)）：在 `lidar_point()` 中同步采集 36 扇区（逆时针每 10° 一束）最近回波，每 280 ms 在 `amr_bt_tx_free() > 160u` 时非阻塞发送 `L <72 hex>\r\n`（0 阻塞主循环，符合 `dashboard/README.md` 协议）。
+      - 前端蓝牙直连与实时建图（[app.py](file:///f:/小车/ebu6470u-lidar-rover/dashboard/server/app.py)、[bt_rfcomm_bridge.ps1](file:///f:/小车/ebu6470u-lidar-rover/dashboard/server/bt_rfcomm_bridge.ps1)、[Start_Dashboard.cmd](file:///f:/小车/ebu6470u-lidar-rover/dashboard/Start_Dashboard.cmd)）：新增 Windows WinRT 蓝牙 RFCOMM 桥接（无 `COM7` 时选择 `BT-RFCOMM` 或直接点 `COM7` 均可自动连小车 MAC `04:26:03:17:05:6E`）；收到每帧 `L <72 hex>` 时在后端按当前位姿做对数几率射线建图并实时推送 `map` 栅格更新，使 2D/3D 沙盘随车行进实时生长迷宫墙体与已探区域。
+      - 检查结果：37/37 单测 PASS；1,200 组仿真到达 `587/600`（`over30=146`）与 `574/600`（`over30=152`，合计超 30 s 由 322 降至 **298**，**0/1,200 碰撞**）；Keil ARMCC 5.06 编译 0 错误 0 警告，`Code=29096、RO=1540、RW=392、ZI=49152`（**31,028 B**，余量 **1,740 B**，`HASH_MISMATCH=0`）；`dashboard/server/test_e2e.py` 返回 `E2E_ALL_CHECKS_PASSED`。**尚未烧录新固件与执行实车验证。**
 - 最近实车运行期间未观察到新复位，历史负载复位的电源原因仍待电压实测。
 - 最新桌面核心回归通过。两张随机迷宫各 600 组有向起终点，分别到达 593、574 组，分别有 1、2 组出现中心离墙小于 0.10 m。仿真没有复现真实硬件调度和陀螺时序，任意两点双向可达仍未验收。
 - Keil ARMCC 5.06 编译为 0 错误、0 警告。Code=30732、RO=1672、RW=364、ZI=50020。当前链接器受 32 KB 镜像限制，启动提示已精简。
