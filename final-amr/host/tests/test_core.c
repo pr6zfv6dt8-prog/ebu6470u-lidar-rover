@@ -361,6 +361,31 @@ int main(void)
     check(wall_turn.v == 0.0f && fabsf(wall_turn.w) >= 0.64f,
           "near-wall escape enforces non-deadband rotation instead of stalling");
 
+    /* A relaxed-mode path passing 13 cm from an occupied wall must NOT trigger
+     * a reactive replan loop (reproduces the real-rover hz=1 deadlock fix). */
+    amr_mission_init(&mission, &(AmrPose){1.34f, 0.67f, 0.0f}, &(AmrPose){2.45f, 1.75f, 0.0f});
+    mark_free_box(&mission.map, 1.10f, 1.90f, 0.50f, 0.85f);
+    {
+        int wx, wy;
+        if (amr_map_xy_to_cell(1.50f, 0.80f, &wx, &wy)) {
+            mission.map.lo[wy * AMR_MAP_W + wx] = AMR_LO_MAX;
+        }
+    }
+    amr_map_rebuild_distance(&mission.map);
+    mission.map_updates = 20;
+    mission.path.count = 3;
+    mission.path.x[0] = 1.34f; mission.path.y[0] = 0.67f;
+    mission.path.x[1] = 1.50f; mission.path.y[1] = 0.67f; /* 13 cm from wall at y=0.80 */
+    mission.path.x[2] = 1.85f; mission.path.y[2] = 0.67f;
+    mission.path_idx = 0;
+    mission.replan_now = false;
+    mission.replan_timer = 1.30f;
+    mission.map_timer = 0.10f;
+    uint16_t repl_before_relaxed = mission.replans;
+    AmrCmd relaxed_cmd = amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(mission.replans == repl_before_relaxed && relaxed_cmd.v > 0.0f,
+          "relaxed-clearance path does not trigger reactive replan deadlock");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

@@ -52,11 +52,15 @@ void amr_mission_set_odom(AmrMission *m, const AmrPose *odom)
 static bool path_remaining_clear(const AmrMission *m)
 {
     if (m->path.count == 0 || m->path_idx >= m->path.count) return false;
-    for (uint16_t i = m->path_idx; i < m->path.count; ++i) {
+    /* Check +/-1 cell (<= 7 cm) so a legal relaxed-mode A* path (> 12 cm from
+     * walls) is never falsely flagged blocked and trapped in a replan loop. */
+    uint16_t start_i = m->path_idx;
+    if (start_i == 0 && m->path.count > 1) start_i = 1;
+    for (uint16_t i = start_i; i < m->path.count; ++i) {
         int cx, cy;
         if (!amr_map_xy_to_cell(m->path.x[i], m->path.y[i], &cx, &cy)) return false;
-        for (int dy = -2; dy <= 2; ++dy) {
-            for (int dx = -2; dx <= 2; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
                 if (amr_map_cell_occupied(&m->map, cx + dx, cy + dy)) return false;
             }
         }
@@ -70,7 +74,16 @@ static bool path_reaches_target_clear(const AmrMission *m, float gx, float gy)
     if (dist_pose(m->path.x[m->path.count - 1], m->path.y[m->path.count - 1], gx, gy) >= AMR_GOAL_TOL_M) {
         return false;
     }
-    return path_remaining_clear(m);
+    for (uint16_t i = m->path_idx; i < m->path.count; ++i) {
+        int cx, cy;
+        if (!amr_map_xy_to_cell(m->path.x[i], m->path.y[i], &cx, &cy)) return false;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (amr_map_cell_occupied(&m->map, cx + dx, cy + dy)) return false;
+            }
+        }
+    }
+    return true;
 }
 
 static bool goal_known_free(const AmrMission *m, float gx, float gy)
@@ -274,13 +287,13 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     bool reactive_replan = false;
     bool pivoting = (m->path.count > 0 && amr_absf(m->last_cmd.v) < 0.05f && front > AMR_FRONT_STOP_M);
     if (m->path.count > 0 && do_map) {
-        if (!active_clear && m->replan_timer >= 0.30f) {
+        if (!active_clear && m->replan_timer >= 1.20f) {
             reactive_replan = true;
         } else if (!reaches_goal && !pivoting) {
-            if (m->replan_timer >= 0.80f &&
-                (!endpoint_has_unknown(m) || end_remain < 0.40f)) {
+            if (m->replan_timer >= 1.50f &&
+                (!endpoint_has_unknown(m) || (m->path.count >= 5u && end_remain < 0.35f))) {
                 reactive_replan = true;
-            } else if (m->replan_timer >= 1.20f && goal_known_free(m, target_x, target_y)) {
+            } else if (m->replan_timer >= 1.50f && goal_known_free(m, target_x, target_y)) {
                 reactive_replan = true;
             }
         }
@@ -293,7 +306,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
         } else if (pivoting) {
             periodic_replan = false;
         } else if (active_clear && endpoint_has_unknown(m) && end_remain >= 0.40f &&
-                   m->replan_timer < 6.0f) {
+                   m->replan_timer < 3.2f) {
             periodic_replan = false;
         }
     }
