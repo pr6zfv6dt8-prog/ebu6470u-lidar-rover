@@ -39,9 +39,14 @@ $dev = AwaitOp ([Windows.Devices.Bluetooth.BluetoothDevice]::FromBluetoothAddres
 if ($null -eq $dev) { [Console]::Error.WriteLine("BT_ERR:DEV_NULL"); exit 1 }
 
 $res = AwaitOp ($dev.GetRfcommServicesAsync([Windows.Devices.Bluetooth.BluetoothCacheMode]::Uncached)) ([Windows.Devices.Bluetooth.Rfcomm.RfcommDeviceServicesResult]) 15000
+if ($null -eq $res -or $res.Services.Count -eq 0) {
+    $res = AwaitOp ($dev.GetRfcommServicesAsync([Windows.Devices.Bluetooth.BluetoothCacheMode]::Cached)) ([Windows.Devices.Bluetooth.Rfcomm.RfcommDeviceServicesResult]) 10000
+}
 $sp = $null
-foreach ($s in $res.Services) {
-    if ($s.ServiceId.Uuid -eq [guid]"00001101-0000-1000-8000-00805f9b34fb") { $sp = $s }
+if ($null -ne $res) {
+    foreach ($s in $res.Services) {
+        if ($s.ServiceId.Uuid -eq [guid]"00001101-0000-1000-8000-00805f9b34fb") { $sp = $s }
+    }
 }
 if ($null -eq $sp) { [Console]::Error.WriteLine("BT_ERR:NO_SPP"); exit 1 }
 
