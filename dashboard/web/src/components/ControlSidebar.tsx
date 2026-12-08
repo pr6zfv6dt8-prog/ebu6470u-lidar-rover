@@ -4,12 +4,12 @@ import { cellToWorld, roverStore, useRoverUi } from '../store/roverStore';
 import { TelemetryCharts } from './TelemetryCharts';
 
 const CLASSIC_PRESETS: { label: string; start: [number, number]; goal: [number, number]; desc: string }[] = [
-  { label: '对角探索 (4,0)→(0,4)', start: [4, 0], goal: [0, 4], desc: '5×5 全场对角未知建图验收路线' },
-  { label: '死胡同绕行 (0,1)→(2,3)', start: [0, 1], goal: [2, 3], desc: '含死胡同与多弯走廊（经典验收）' },
-  { label: '隔墙绕行 (1,3)→(2,3)', start: [1, 3], goal: [2, 3], desc: '一墙之隔绕行 10 格，考验反向 Flood-Fill' },
-  { label: '反斜对角 (0,0)→(4,4)', start: [0, 0], goal: [4, 4], desc: '左上至右下穿越西侧未知深水区' },
-  { label: '相邻格直行 (4,0)→(4,1)', start: [4, 0], goal: [4, 1], desc: 'L1 70cm 短段航向闭环基准测试' },
-  { label: '中轴穿行 (4,2)→(0,2)', start: [4, 2], goal: [0, 2], desc: '中路纵深多岔口探索测试' },
+  { label: '对角探索 (0,0)→(4,4)', start: [0, 0], goal: [4, 4], desc: '左下 (0,0) → 右上 (4,4) 全场对角建图验收路线' },
+  { label: '死胡同绕行 (1,4)→(3,2)', start: [1, 4], goal: [3, 2], desc: '含死胡同与多弯走廊（经典 22.55s 验收路线）' },
+  { label: '隔墙绕行 (3,3)→(3,2)', start: [3, 3], goal: [3, 2], desc: '一墙之隔绕行 10 格，考验反向 Flood-Fill' },
+  { label: '反斜对角 (0,4)→(4,0)', start: [0, 4], goal: [4, 0], desc: '左上 (0,4) → 右下 (4,0) 穿越西侧未知深水区' },
+  { label: '相邻格直行 (0,0)→(1,0)', start: [0, 0], goal: [1, 0], desc: 'L1 70cm 短段航向闭环基准测试' },
+  { label: '中轴穿行 (2,0)→(2,4)', start: [2, 0], goal: [2, 4], desc: '正南 → 正北中路纵深多岔口探索测试' },
 ];
 
 export const ControlSidebar: React.FC = () => {
@@ -120,33 +120,33 @@ export const ControlSidebar: React.FC = () => {
                 </span>
               </div>
               <div className="flex items-center gap-1 font-mono text-xs text-slate-100">
-                <span className="text-[10px] text-slate-400">行</span>
+                <span className="text-[10px] text-slate-400">X</span>
                 <select
-                  aria-label="起点行"
+                  aria-label="起点X(东)"
                   value={ui.startCell[0]}
                   onChange={(e) =>
                     roverStore.updateUi({ startCell: [Number(e.target.value), ui.startCell[1]] })
                   }
                   className="bg-slate-900 border border-emerald-500/40 rounded px-1 py-0.5 font-bold text-emerald-200 focus:outline-none cursor-pointer"
                 >
-                  {[0, 1, 2, 3, 4].map((r) => (
-                    <option key={r} className="bg-slate-900" value={r}>
-                      {r}
+                  {[0, 1, 2, 3, 4].map((x) => (
+                    <option key={x} className="bg-slate-900" value={x}>
+                      {x}
                     </option>
                   ))}
                 </select>
-                <span className="text-[10px] text-slate-400 ml-0.5">列</span>
+                <span className="text-[10px] text-slate-400 ml-0.5">Y</span>
                 <select
-                  aria-label="起点列"
+                  aria-label="起点Y(北)"
                   value={ui.startCell[1]}
                   onChange={(e) =>
                     roverStore.updateUi({ startCell: [ui.startCell[0], Number(e.target.value)] })
                   }
                   className="bg-slate-900 border border-emerald-500/40 rounded px-1 py-0.5 font-bold text-emerald-200 focus:outline-none cursor-pointer"
                 >
-                  {[0, 1, 2, 3, 4].map((c) => (
-                    <option key={c} className="bg-slate-900" value={c}>
-                      {c}
+                  {[0, 1, 2, 3, 4].map((y) => (
+                    <option key={y} className="bg-slate-900" value={y}>
+                      {y}
                     </option>
                   ))}
                 </select>
@@ -160,33 +160,33 @@ export const ControlSidebar: React.FC = () => {
                 </span>
               </div>
               <div className="flex items-center gap-1 font-mono text-xs text-slate-100">
-                <span className="text-[10px] text-slate-400">行</span>
+                <span className="text-[10px] text-slate-400">X</span>
                 <select
-                  aria-label="终点行"
+                  aria-label="终点X(东)"
                   value={ui.goalCell[0]}
                   onChange={(e) =>
                     roverStore.updateUi({ goalCell: [Number(e.target.value), ui.goalCell[1]] })
                   }
                   className="bg-slate-900 border border-amber-500/40 rounded px-1 py-0.5 font-bold text-amber-200 focus:outline-none cursor-pointer"
                 >
-                  {[0, 1, 2, 3, 4].map((r) => (
-                    <option key={r} className="bg-slate-900" value={r}>
-                      {r}
+                  {[0, 1, 2, 3, 4].map((x) => (
+                    <option key={x} className="bg-slate-900" value={x}>
+                      {x}
                     </option>
                   ))}
                 </select>
-                <span className="text-[10px] text-slate-400 ml-0.5">列</span>
+                <span className="text-[10px] text-slate-400 ml-0.5">Y</span>
                 <select
-                  aria-label="终点列"
+                  aria-label="终点Y(北)"
                   value={ui.goalCell[1]}
                   onChange={(e) =>
                     roverStore.updateUi({ goalCell: [ui.goalCell[0], Number(e.target.value)] })
                   }
                   className="bg-slate-900 border border-amber-500/40 rounded px-1 py-0.5 font-bold text-amber-200 focus:outline-none cursor-pointer"
                 >
-                  {[0, 1, 2, 3, 4].map((c) => (
-                    <option key={c} className="bg-slate-900" value={c}>
-                      {c}
+                  {[0, 1, 2, 3, 4].map((y) => (
+                    <option key={y} className="bg-slate-900" value={y}>
+                      {y}
                     </option>
                   ))}
                 </select>

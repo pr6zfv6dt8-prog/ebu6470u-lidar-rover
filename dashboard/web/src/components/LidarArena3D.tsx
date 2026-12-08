@@ -68,11 +68,11 @@ function createArenaFloorTexture(): THREE.CanvasTexture {
     ctx.stroke();
   }
 
-  // Cell coordinate plaques & centre target reticles
-  for (let r = 0; r < 5; r++) {
-    for (let c = 0; c < 5; c++) {
-      const x0 = c * cellPx;
-      const y0 = r * cellPx;
+  // Cell coordinate plaques (x, y): (0,0) bottom-left .. (4,4) top-right (+X East, +Y North)
+  for (let cyIdx = 0; cyIdx < 5; cyIdx++) {
+    for (let cxIdx = 0; cxIdx < 5; cxIdx++) {
+      const x0 = cxIdx * cellPx;
+      const y0 = (4 - cyIdx) * cellPx;
       const cx = x0 + cellPx * 0.5;
       const cy = y0 + cellPx * 0.5;
 
@@ -89,14 +89,24 @@ function createArenaFloorTexture(): THREE.CanvasTexture {
 
       ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
       ctx.font = 'bold 24px ui-monospace, Consolas, monospace';
-      ctx.fillText(`(${r},${c})`, x0 + 16, y0 + 34);
+      ctx.fillText(`(${cxIdx},${cyIdx})`, x0 + 16, y0 + 34);
 
-      const [wx, wy] = cellToWorld(r, c);
+      const [wx, wy] = cellToWorld(cxIdx, cyIdx);
       ctx.fillStyle = 'rgba(100, 116, 139, 0.48)';
       ctx.font = '16px ui-monospace, Consolas, monospace';
       ctx.fillText(`${wx.toFixed(2)},${wy.toFixed(2)}m`, x0 + 16, y0 + cellPx - 16);
     }
   }
+
+  // Compass direction markers on arena floor edges (+Y North top, +X East right)
+  ctx.fillStyle = 'rgba(52, 211, 153, 0.85)';
+  ctx.font = 'bold 26px ui-monospace, Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('▲ +Y 北 (N)', size * 0.5, 30);
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.85)';
+  ctx.textAlign = 'right';
+  ctx.fillText('+X 东 (E) ▶', size - 16, size - 14);
+  ctx.textAlign = 'left';
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.anisotropy = 8;
@@ -857,9 +867,9 @@ export const LidarArena3D: React.FC<{ compact?: boolean }> = ({ compact = false 
       const wx = hitVec.x;
       const wy = -hitVec.z;
       if (wx < 0 || wx > ARENA_M || wy < 0 || wy > ARENA_M) return null;
-      const col = Math.max(0, Math.min(4, Math.floor(wx / CELL_M)));
+      const cx = Math.max(0, Math.min(4, Math.floor(wx / CELL_M)));
       const cy = Math.max(0, Math.min(4, Math.floor(wy / CELL_M)));
-      return [4 - cy, col];
+      return [cx, cy];
     };
 
     const onPointerDown = (e: PointerEvent) => {

@@ -21,8 +21,8 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const ui = useRoverUi();
   const [hoverInfo, setHoverInfo] = useState<{
-    row: number;
-    col: number;
+    cx: number;
+    cy: number;
     wx: number;
     wy: number;
     wallHit?: { kind: 'v' | 'h'; x: number; y: number; px1: number; py1: number; px2: number; py2: number };
@@ -154,21 +154,35 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
         ctx.fillText(`${m.toFixed(1)}`, hxLeft - 7, hy + 4);
       }
 
-      // Cell coordinate labels (row, col)
+      // Cartesian axis direction indicators (+X East right, +Y North up)
+      const [oxPx, oyPx] = toPx(0, 0);
+      const [exPx] = toPx(ARENA_M, 0);
+      const [, nyPx] = toPx(0, ARENA_M);
+      ctx.save();
+      ctx.font = 'bold 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.92)';
       ctx.textAlign = 'left';
-      for (let r = 0; r < 5; r++) {
-        for (let c = 0; c < 5; c++) {
-          const wx = c * CELL_M;
-          const wy = (5 - r) * CELL_M;
+      ctx.fillText('↑ +Y 北 (N)', oxPx + 4, nyPx - 8);
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.92)';
+      ctx.textAlign = 'right';
+      ctx.fillText('+X 东 (E) →', exPx, oyPx + 27);
+      ctx.restore();
+
+      // Cell coordinate labels (x, y): (0,0) bottom-left .. (4,4) top-right
+      ctx.textAlign = 'left';
+      for (let cyIdx = 0; cyIdx < 5; cyIdx++) {
+        for (let cxIdx = 0; cxIdx < 5; cxIdx++) {
+          const wx = cxIdx * CELL_M;
+          const wy = (cyIdx + 1) * CELL_M;
           const [cx, cy] = toPx(wx, wy);
-          const isHover = hoverRef.current && hoverRef.current.row === r && hoverRef.current.col === c;
+          const isHover = hoverRef.current && hoverRef.current.cx === cxIdx && hoverRef.current.cy === cyIdx;
           if (isHover && !state.wallEditMode) {
             ctx.fillStyle = 'rgba(34, 211, 238, 0.08)';
             ctx.fillRect(cx + 1, cy + 1, CELL_M * scale - 2, CELL_M * scale - 2);
           }
-          ctx.fillStyle = isHover ? 'rgba(103, 232, 249, 0.92)' : 'rgba(148, 163, 184, 0.38)';
+          ctx.fillStyle = isHover ? 'rgba(103, 232, 249, 0.92)' : 'rgba(148, 163, 184, 0.42)';
           ctx.font = '500 10.5px ui-monospace, Consolas, monospace';
-          ctx.fillText(`(${r},${c})`, cx + 6, cy + 15);
+          ctx.fillText(`(${cxIdx},${cyIdx})`, cx + 6, cy + 15);
         }
       }
 
@@ -383,8 +397,26 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
       const [spx, spy] = toPx(sx, sy);
       const [gpx, gpy] = toPx(gx, gy);
 
-      // Start badge
+      // Start badge + initial heading arrow
       ctx.save();
+      const sRad = (state.startHeadingDeg * Math.PI) / 180;
+      const arrowLen = 22;
+      const ax = spx + Math.cos(sRad) * arrowLen;
+      const ay = spy - Math.sin(sRad) * arrowLen;
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.92)';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(spx, spy);
+      ctx.lineTo(ax, ay);
+      ctx.stroke();
+      ctx.fillStyle = '#34d399';
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax - Math.cos(sRad - 0.5) * 6, ay + Math.sin(sRad - 0.5) * 6);
+      ctx.lineTo(ax - Math.cos(sRad + 0.5) * 6, ay + Math.sin(sRad + 0.5) * 6);
+      ctx.closePath();
+      ctx.fill();
+
       ctx.strokeStyle = 'rgba(16, 185, 129, 0.9)';
       ctx.fillStyle = 'rgba(16, 185, 129, 0.18)';
       ctx.lineWidth = 2;
@@ -511,9 +543,8 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
     const [wx, wy] = toWorld(px, py);
     if (wx < 0 || wx > ARENA_M || wy < 0 || wy > ARENA_M) return null;
 
-    const col = Math.max(0, Math.min(4, Math.floor(wx / CELL_M)));
+    const cx = Math.max(0, Math.min(4, Math.floor(wx / CELL_M)));
     const cy = Math.max(0, Math.min(4, Math.floor(wy / CELL_M)));
-    const row = 4 - cy;
 
     // Detect internal grid wall proximity for wall editor
     let wallHit:
@@ -529,12 +560,12 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
       const [px2, py2] = toPx(nearVx * CELL_M, (cy + 1) * CELL_M);
       wallHit = { kind: 'v', x: nearVx, y: cy, px1, py1, px2, py2 };
     } else if (dyH < 0.11 && nearHy >= 1 && nearHy <= 4) {
-      const [px1, py1] = toPx(col * CELL_M, nearHy * CELL_M);
-      const [px2, py2] = toPx((col + 1) * CELL_M, nearHy * CELL_M);
-      wallHit = { kind: 'h', x: col, y: nearHy, px1, py1, px2, py2 };
+      const [px1, py1] = toPx(cx * CELL_M, nearHy * CELL_M);
+      const [px2, py2] = toPx((cx + 1) * CELL_M, nearHy * CELL_M);
+      wallHit = { kind: 'h', x: cx, y: nearHy, px1, py1, px2, py2 };
     }
 
-    return { row, col, wx, wy, wallHit };
+    return { cx, cy, wx, wy, wallHit };
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -553,22 +584,24 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
       });
       return;
     }
-    roverStore.updateUi({ startCell: [info.row, info.col] });
+    roverStore.updateUi({ startCell: [info.cx, info.cy] });
   };
 
   const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     const info = locatePointer(e);
     if (!info) return;
-    roverStore.updateUi({ goalCell: [info.row, info.col] });
+    roverStore.updateUi({ goalCell: [info.cx, info.cy] });
   };
 
   const frame = ui.latestFrame;
   const pose = frame?.pose || [0.35, 0.35, 0];
-  const [curRow, curCol] = [
-    Math.max(0, Math.min(4, 4 - Math.floor(pose[1] / CELL_M))),
+  const [curX, curY] = [
     Math.max(0, Math.min(4, Math.floor(pose[0] / CELL_M))),
+    Math.max(0, Math.min(4, Math.floor(pose[1] / CELL_M))),
   ];
+  void curX;
+  void curY;
 
   return (
     <div ref={containerRef} className="relative w-full h-full select-none overflow-hidden">
@@ -587,7 +620,7 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
           <div className="bg-slate-900/85 backdrop-blur border border-cyan-500/30 rounded-lg px-2.5 py-1 text-[11px] font-mono text-cyan-200 w-fit">
             {ui.wallEditMode && hoverInfo.wallHit
               ? `点击切换墙体 [${hoverInfo.wallHit.kind.toUpperCase()} ${hoverInfo.wallHit.x},${hoverInfo.wallHit.y}]`
-              : `2D 格 (${hoverInfo.row},${hoverInfo.col}) · 格心 (${cellToWorld(hoverInfo.row, hoverInfo.col).join(', ')})m`}
+              : `2D 格 (${hoverInfo.cx},${hoverInfo.cy}) · 格心 (${cellToWorld(hoverInfo.cx, hoverInfo.cy).join(', ')})m`}
           </div>
         </div>
       )}

@@ -111,16 +111,16 @@ export const MAP_RES = 0.05;
 export const ARENA_M = 3.50;
 export const CELL_M = 0.70;
 
-export function cellToWorld(row: number, col: number): [number, number] {
-  const c = Math.max(0, Math.min(4, Math.round(col)));
-  const r = Math.max(0, Math.min(4, Math.round(row)));
-  return [Number(((c + 0.5) * CELL_M).toFixed(2)), Number(((4 - r + 0.5) * CELL_M).toFixed(2))];
+export function cellToWorld(cx: number, cy: number): [number, number] {
+  const x = Math.max(0, Math.min(4, Math.round(cx)));
+  const y = Math.max(0, Math.min(4, Math.round(cy)));
+  return [Number(((x + 0.5) * CELL_M).toFixed(2)), Number(((y + 0.5) * CELL_M).toFixed(2))];
 }
 
 export function worldToCell(x: number, y: number): [number, number] {
-  const col = Math.max(0, Math.min(4, Math.floor(x / CELL_M)));
+  const cx = Math.max(0, Math.min(4, Math.floor(x / CELL_M)));
   const cy = Math.max(0, Math.min(4, Math.floor(y / CELL_M)));
-  return [4 - cy, col];
+  return [cx, cy];
 }
 
 export function decodeMapRle(rle: string, target: Uint8Array): void {
@@ -214,9 +214,9 @@ class RoverWorldStore {
     showLaserRays: true,
     showPpiScope: true,
     wallEditMode: false,
-    startCell: [4, 0] as [number, number],
+    startCell: [0, 0] as [number, number],
     startHeadingDeg: 0 as number,
-    goalCell: [0, 4] as [number, number],
+    goalCell: [4, 4] as [number, number],
     guard: {
       enabled: true,
       timeout_s: 45,

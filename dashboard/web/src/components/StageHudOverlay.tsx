@@ -6,8 +6,8 @@ export const StageHudOverlay: React.FC = () => {
   const ui = useRoverUi();
   const frame = ui.latestFrame;
   const pose = frame ? frame.true_pose || frame.pose : [0.35, 0.35, 0];
-  const curRow = Math.max(0, Math.min(4, 4 - Math.floor(pose[1] / CELL_M)));
-  const curCol = Math.max(0, Math.min(4, Math.floor(pose[0] / CELL_M)));
+  const curRow = Math.max(0, Math.min(4, Math.floor(pose[0] / CELL_M)));
+  const curCol = Math.max(0, Math.min(4, Math.floor(pose[1] / CELL_M)));
   const m = ui.metrics;
   const summary = ui.completionSummary;
 
@@ -42,7 +42,9 @@ export const StageHudOverlay: React.FC = () => {
       sy,
       gx,
       gy,
+      start_theta_deg: ui.startHeadingDeg,
       retain_map: false,
+      auto_return: ui.autoReturnOnDone,
     });
   };
 
