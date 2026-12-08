@@ -43,6 +43,8 @@ export interface RoverFrame {
   fs: number;
   fs_hex: string;
   rst: string;
+  exit_time_s?: number;
+  return_time_s?: number;
 }
 
 export interface LaserHit {
@@ -77,6 +79,8 @@ export interface ReplayInfo {
 
 export interface RunMetrics {
   elapsedS: number;
+  exitTimeS: number;
+  returnTimeS: number;
   distanceM: number;
   exploredPct: number;
   speedMps: number;
@@ -89,6 +93,8 @@ export interface CompletionSummary {
   startCell: [number, number];
   goalCell: [number, number];
   elapsedS: number;
+  exitTimeS: number;
+  returnTimeS: number;
   distanceM: number;
   exploredPct: number;
   replans: number;
@@ -231,6 +237,8 @@ class RoverWorldStore {
     } as ReplayInfo,
     metrics: {
       elapsedS: 0,
+      exitTimeS: 0,
+      returnTimeS: 0,
       distanceM: 0,
       exploredPct: 0,
       speedMps: 0,
@@ -317,6 +325,13 @@ class RoverWorldStore {
       this.travelAccumM = 0;
       this.lastPoseForDist = null;
       this.legStartTimeS = null;
+      this.ui.metrics = {
+        ...this.ui.metrics,
+        elapsedS: 0,
+        exitTimeS: 0,
+        returnTimeS: 0,
+        distanceM: 0,
+      };
     }
   }
 
@@ -619,8 +634,28 @@ class RoverWorldStore {
         const remainM = Math.hypot(gx - poseXY[0], gy - poseXY[1]);
         const speed = frame.vel ? Math.abs(frame.vel[0]) : Math.abs(frame.cmd[0]);
 
+        // Compute authoritative outbound (et) and return (rt) timers from STM32/C-Sim,
+        // falling back to live elapsed clock while the active leg is still in progress.
+        const fwExit = Number(frame.exit_time_s ?? 0);
+        const fwRet = Number(frame.return_time_s ?? 0);
+        let exitTimeS = fwExit > 0 ? fwExit : this.ui.metrics.exitTimeS;
+        let returnTimeS = fwRet > 0 ? fwRet : this.ui.metrics.returnTimeS;
+        if (frame.state === 'TO_EXIT' && frame.run === 1 && fwExit <= 0) {
+          exitTimeS = Math.max(0, elapsed);
+          returnTimeS = 0;
+        } else if (frame.state === 'RETURN' && frame.run === 1 && fwRet <= 0) {
+          if (exitTimeS <= 0) exitTimeS = this.ui.metrics.exitTimeS;
+          returnTimeS = Math.max(0, elapsed - exitTimeS);
+        }
+        const totalDisplayS =
+          fwExit > 0 && fwRet > 0
+            ? fwExit + fwRet
+            : Math.max(0, elapsed, exitTimeS + returnTimeS);
+
         this.ui.metrics = {
-          elapsedS: Number(Math.max(0, elapsed).toFixed(2)),
+          elapsedS: Number(totalDisplayS.toFixed(1)),
+          exitTimeS: Number(exitTimeS.toFixed(1)),
+          returnTimeS: Number(returnTimeS.toFixed(1)),
           distanceM: Number(this.travelAccumM.toFixed(2)),
           exploredPct: this.ui.metrics.exploredPct,
           speedMps: Number(speed.toFixed(2)),
@@ -631,12 +666,19 @@ class RoverWorldStore {
 
         // Detect transition into DONE to trigger arrival summary card (skip premature card while auto-return is pending)
         const isNowDone = frame.state === 'DONE' && (frame.run === 0 || this.ui.mode === 'live');
-        const waitingAutoReturn = this.ui.autoReturnOnDone && this.ui.legLabel === 'outbound';
-        if (isNowDone && this.wasRunning && !waitingAutoReturn && this.travelAccumM > 0.12) {
+        const waitingAutoReturn =
+          this.ui.autoReturnOnDone && this.ui.legLabel === 'outbound' && fwRet <= 0;
+        if (
+          isNowDone &&
+          !waitingAutoReturn &&
+          ((this.wasRunning && this.travelAccumM > 0.12) || (fwExit > 0 && fwRet > 0 && !this.ui.completionSummary))
+        ) {
           this.ui.completionSummary = {
             startCell: worldToCell(frame.start[0], frame.start[1]),
             goalCell: worldToCell(gx, gy),
             elapsedS: this.ui.metrics.elapsedS,
+            exitTimeS: this.ui.metrics.exitTimeS,
+            returnTimeS: this.ui.metrics.returnTimeS,
             distanceM: this.ui.metrics.distanceM,
             exploredPct: this.ui.metrics.exploredPct,
             replans: this.ui.metrics.replans,
@@ -644,9 +686,13 @@ class RoverWorldStore {
             finalPose: frame.pose,
             mode: this.ui.mode,
           };
+          const legDesc =
+            this.ui.metrics.returnTimeS > 0
+              ? `往返完成 · 去程 ${this.ui.metrics.exitTimeS.toFixed(1)}s / 回程 ${this.ui.metrics.returnTimeS.toFixed(1)}s`
+              : `已抵达目标格 (${worldToCell(gx, gy).join(',')}) · 用时 ${this.ui.metrics.elapsedS.toFixed(1)}s`;
           this.ui.handshake = {
             stage: 'idle',
-            detail: `${this.ui.legLabel === 'return' ? '往返完成，已返回' : '已抵达目标格'} (${worldToCell(gx, gy).join(',')}) · 用时 ${this.ui.metrics.elapsedS.toFixed(1)}s`,
+            detail: legDesc,
           };
         }
         this.wasRunning = frame.run === 1 && frame.state !== 'DONE';

@@ -123,7 +123,7 @@ static void emit_frame(const float *rays, int ray_count, float min_wall, AmrCmd 
            "\"cmd\":[%.3f,%.3f],\"vel\":[%.3f,%.3f],"
            "\"front\":%.3f,\"left\":%.3f,\"right\":%.3f,\"min_wall\":%.3f,"
            "\"gz\":%.1f,\"gpk\":%.1f,\"wd\":[%.3f,%.3f],\"hz\":4850,"
-           "\"map_occ\":%u,\"replans\":%u,\"collisions\":%d,\"path_idx\":%u,\"path\":[",
+           "\"map_occ\":%u,\"replans\":%u,\"collisions\":%d,\"exit_time_s\":%.2f,\"return_time_s\":%.2f,\"path_idx\":%u,\"path\":[",
            g_step_count, g_mission.t, amr_state_name(g_mission.state), g_running ? 1 : 0,
            g_mission.pose.x, g_mission.pose.y, g_mission.pose.theta,
            g_robot.x, g_robot.y, g_robot.theta,
@@ -135,6 +135,7 @@ static void emit_frame(const float *rays, int ray_count, float min_wall, AmrCmd 
            gz_dps, g_gz_peak, g_left_dist, g_right_dist,
            (unsigned)amr_map_occupied_count(&g_mission.map),
            (unsigned)g_mission.replans, g_collisions,
+           g_mission.exit_time, g_mission.return_time,
            (unsigned)g_mission.path_idx);
 
     for (uint16_t i = 0; i < g_mission.path.count; ++i) {

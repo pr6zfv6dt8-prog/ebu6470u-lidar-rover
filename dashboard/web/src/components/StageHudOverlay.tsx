@@ -64,7 +64,21 @@ export const StageHudOverlay: React.FC = () => {
           <span className="text-slate-700">|</span>
 
           <div className="flex items-center gap-1">
-            <span className="text-slate-400">耗时</span>
+            <span className="text-slate-400">去程</span>
+            <span className="font-mono font-semibold text-cyan-300">
+              {m.exitTimeS > 0 ? `${m.exitTimeS.toFixed(1)}s` : '--'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <span className="text-slate-400">回程</span>
+            <span className="font-mono font-semibold text-amber-300">
+              {m.returnTimeS > 0 ? `${m.returnTimeS.toFixed(1)}s` : '--'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <span className="text-slate-400">总计</span>
             <span className="font-mono font-semibold text-slate-100">{m.elapsedS.toFixed(1)}s</span>
           </div>
 
@@ -145,22 +159,30 @@ export const StageHudOverlay: React.FC = () => {
             </div>
           </div>
 
-          <div className="grid grid-cols-4 gap-2 my-2.5 text-center font-mono">
+          <div className="grid grid-cols-5 gap-2 my-2.5 text-center font-mono">
             <div className="bg-slate-900/90 rounded-xl py-1.5 px-2">
-              <div className="text-[10px] text-slate-400">总耗时</div>
-              <div className="text-sm font-bold text-cyan-300">{summary.elapsedS.toFixed(1)} s</div>
+              <div className="text-[10px] text-slate-400">去程耗时</div>
+              <div className="text-sm font-bold text-cyan-300">
+                {summary.exitTimeS > 0 ? `${summary.exitTimeS.toFixed(1)} s` : '--'}
+              </div>
+            </div>
+            <div className="bg-slate-900/90 rounded-xl py-1.5 px-2">
+              <div className="text-[10px] text-slate-400">回程耗时</div>
+              <div className="text-sm font-bold text-amber-300">
+                {summary.returnTimeS > 0 ? `${summary.returnTimeS.toFixed(1)} s` : '--'}
+              </div>
+            </div>
+            <div className="bg-slate-900/90 rounded-xl py-1.5 px-2">
+              <div className="text-[10px] text-slate-400">往返总计</div>
+              <div className="text-sm font-bold text-slate-100">{summary.elapsedS.toFixed(1)} s</div>
             </div>
             <div className="bg-slate-900/90 rounded-xl py-1.5 px-2">
               <div className="text-[10px] text-slate-400">行驶里程</div>
               <div className="text-sm font-bold text-emerald-300">{summary.distanceM.toFixed(2)} m</div>
             </div>
             <div className="bg-slate-900/90 rounded-xl py-1.5 px-2">
-              <div className="text-[10px] text-slate-400">地图探索率</div>
-              <div className="text-sm font-bold text-amber-300">{summary.exploredPct.toFixed(1)}%</div>
-            </div>
-            <div className="bg-slate-900/90 rounded-xl py-1.5 px-2">
-              <div className="text-[10px] text-slate-400">A* 重规划</div>
-              <div className="text-sm font-bold text-slate-200">{summary.replans} 次</div>
+              <div className="text-[10px] text-slate-400">探索率</div>
+              <div className="text-sm font-bold text-sky-300">{summary.exploredPct.toFixed(1)}%</div>
             </div>
           </div>
 

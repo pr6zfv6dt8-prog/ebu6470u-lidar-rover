@@ -175,6 +175,28 @@ export const ControlSidebar: React.FC = () => {
             </button>
           </div>
 
+          {/* Live Outbound / Return / Total Timing Strip (from STM32 et/rt) */}
+          <div className="mt-2.5 grid grid-cols-3 gap-1.5 text-center font-mono">
+            <div className="bg-slate-950/80 border border-cyan-500/25 rounded-lg py-1 px-1.5">
+              <div className="text-[10px] text-slate-400">去程秒数</div>
+              <div className="text-xs font-bold text-cyan-300">
+                {ui.metrics.exitTimeS > 0 ? `${ui.metrics.exitTimeS.toFixed(1)} s` : '--'}
+              </div>
+            </div>
+            <div className="bg-slate-950/80 border border-amber-500/25 rounded-lg py-1 px-1.5">
+              <div className="text-[10px] text-slate-400">回程秒数</div>
+              <div className="text-xs font-bold text-amber-300">
+                {ui.metrics.returnTimeS > 0 ? `${ui.metrics.returnTimeS.toFixed(1)} s` : '--'}
+              </div>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-700/70 rounded-lg py-1 px-1.5">
+              <div className="text-[10px] text-slate-400">往返总计</div>
+              <div className="text-xs font-bold text-slate-100">
+                {ui.metrics.elapsedS > 0 ? `${ui.metrics.elapsedS.toFixed(1)} s` : '--'}
+              </div>
+            </div>
+          </div>
+
           {/* Echo Handshake Progress Bar */}
           <div
             className={`mt-2.5 rounded-lg px-2.5 py-1.5 text-[11px] border flex items-center justify-between ${
