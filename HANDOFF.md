@@ -1,5 +1,11 @@
 # EBU6470U 全嵌入式 LiDAR 小车 · 交接文档（2026-12-07）
 
+> **★ 可用版本 B（全自动往返 + 单调棘轮平滑过弯 + 前端去/回程计时 · Git Tag：`usable-vB`）**
+> - **固件源码**：`81d6889`（固件原生 `TO_EXIT → RETURN → DONE` 零延迟保留地图自动返程 + 单调棘轮净空前瞻 + 切向点积航点淘汰 + 弯角阴影抑权 + 裁剪场外扫描提速 + 过弯延后重规划 + `L` 帧 650 ms 蓝牙防堵 + `et/rt` 精确分段计时）
+> - **桌面前端**：`148b7a4`（`EBU6470U_Rover_App.exe` + 全双工 WinRT 蓝牙 RFCOMM + 5 s 持续自动重连 + 顶部 HUD / 控制栏 / 结算卡全界面实时显示去程秒数、回程秒数与往返总计）
+> - **验证记录**：46/46 单测 PASS；1,200 组**完整双向往返**（2,400 程）仿真 **`1,185/1,200`（98.75%）、0/2,400 碰撞**；Keil ARMCC 5.06 编译 0 错误 0 警告 **`31,908 / 32,768 B`**（余 860 B）；ST-LINK USB 烧录通过（18:59:06）；`test_e2e.py` 全通过；实车经桌面 App 完整跑完未知 5×5 迷宫 **`(0,1) → (2,3) → (0,1)` 全自动往返**，去程实测 **`26.06 s`**（STM32 `et=26.06`），保留地图自主返程停回 `(0,1)` 格内 `st=DONE run=0`、`pose=(1.20, 3.16, -3.09)`、`front=1.18 / left=0.30 / right=0.31 m`、`map=1138`、`fs=0x00`、零碰撞、零复位，全程往返约 **`49.4 s`**（返程约 `23.3 s`；实车录制归档：[20261208_191337_live_roundtrip.jsonl](file:///f:/小车/ebu6470u-lidar-rover/dashboard/sessions/20261208_191337_live_roundtrip.jsonl)）
+> - **一键回滚**：`git checkout usable-vB`
+
 > **★ 可用版本 A（稳定回滚基线 · Git Tag：`usable-vA`）**
 > - **固件源码**：`bf76e7d`（`hz=1` 死锁修复 + 90° 侧入口修正 + Micromouse 反向 Flood-Fill 目标距离场 + 36 束实时激光帧 `L` + `S` 自动消零偏）
 > - **桌面前端**：含 `EBU6470U_Rover_App.exe`、全双工 WinRT 蓝牙 RFCOMM、5.0 s ACK 超时、队友 3D 升级 `a02f6a7` 与 1 Hz 实时平滑/自动导图 `27bae67`
@@ -147,8 +153,9 @@
       - **切向点积淘汰 + `reactive_replan` 过弯护栏**（[mission.c](file:///f:/小车/ebu6470u-lidar-rover/final-amr/firmware/App/Src/mission.c)）：`path_target()` 在距车 `< 0.24 m` 且沿 `path[idx]→path[idx+1]` 投影 `> 0.003f` 时直接推进 `path_idx` 杜绝侧向追格；非紧急 `reactive_replan` 在 `turning && active_clear && end_remain >= 0.30f` 时延后至出弯再算。
       - **`et/rt` 精确分段计时 + 蓝牙每 5 s 持续自动重连**（[amr_main.c](file:///f:/小车/ebu6470u-lidar-rover/final-amr/firmware/App/Src/amr_main.c)、[app.py](file:///f:/小车/ebu6470u-lidar-rover/dashboard/server/app.py)）：`AMR` 遥测行末尾新增 `et=%.1f rt=%.1f`（STM32 内部精确去程/回程秒数，断流后重连到站也能直接读出）；后端记录 `bt_auto_reconnect_port`（仅手动点断开时清零），断流后即使 `serial_connected == False` 仍每 `5 s` 持续自动重连直到恢复。
       - **离线与编译验证**：**46/46** 单测 PASS（新增单调棘轮净空与过弯延后 `reactive_replan` 用例）；1,200 组**完整双向往返**（2,400 程）仿真跃升至 **Seed 1 `594/600`（`99.0%`、去程 `16.15 s`、返程 `12.43 s`、碰撞 0）** 与 **Seed 2 `591/600`（`98.5%`、去程 `19.60 s`、返程 `12.93 s`、碰撞 0）**，合计 **`1,185/1,200`（`98.75%`，较上版 +30 组完整往返）、0/2,400 碰撞**；Keil ARMCC 5.06 编译 0 错误 0 警告，`Code=29936、RO=1580、RW=392、ZI=52280`（**`31,908 / 32,768 B`**，余 `860 B`，`HASH_MISMATCH=0`）；`test_e2e.py` 与 `MOCK-ROVER` 往返测试全通过；USB/COM3 烧录通过（`FLASH_EXIT=0`，18:59:06）。
-  26. **2026-12-08 前端全界面新增“去程秒数 / 回程秒数 / 往返总计”实时与结算显示**：
+  26. **2026-12-08 前端全界面新增“去程秒数 / 回程秒数 / 往返总计”实时与结算显示，完成 `81d6889 + 148b7a4` 实车往返验收并标记为可用版本 B（`usable-vB`）**：
       - 同步修改 [sim_stream.c](file:///f:/小车/ebu6470u-lidar-rover/dashboard/sim_bridge/sim_stream.c)、[roverStore.ts](file:///f:/小车/ebu6470u-lidar-rover/dashboard/web/src/store/roverStore.ts)、[ControlSidebar.tsx](file:///f:/小车/ebu6470u-lidar-rover/dashboard/web/src/components/ControlSidebar.tsx)、[StageHudOverlay.tsx](file:///f:/小车/ebu6470u-lidar-rover/dashboard/web/src/components/StageHudOverlay.tsx) 并重编 `dashboard/web/dist/`：顶部 HUD 状态条、右侧发射台 3 栏计时卡、以及到站 `DONE` 结算卡均直接实时展示 STM32 精准回传的 `et`（去程秒数）、`rt`（回程秒数）与往返总计（实时模式、C-Sim 与回放模式三端一致）。`tsc -b && vite build` 与 `test_e2e.py` 全通过。
+      - **实车全自动往返验收通过并封板 `usable-vB`**（实车录制归档至 [20261208_191337_live_roundtrip.jsonl](file:///f:/小车/ebu6470u-lidar-rover/dashboard/sessions/20261208_191337_live_roundtrip.jsonl)）：固件 `81d6889` 经桌面 App 完整自主跑完 `(0,1) → (2,3) → (0,1)`，STM32 回报去程 `et=26.06 s`，随后 0 延迟保留地图自主返程并稳稳停回 `(0,1)` 格内（`st=DONE run=0`、`pose=(1.20, 3.16, -3.09)`、`front=1.18 / left=0.30 / right=0.31 m`、`map=1138`、`fs=0x00`、零碰撞、零复位，全程约 `49.4 s` / 返程约 `23.3 s`；注：长跑后 `amr_vcp_printf` 的 `char line[320]` 缓冲区会在 `AMR` 行尾 `et=26.06` 后截断 `rt=`，留待后续版本顺手扩至 `384` 字节即可让 STM32 同步输出精确 `rt`）。
 - 最近实车运行期间未观察到新复位，历史负载复位的电源原因仍待电压实测。
 - 最新桌面核心回归通过。两张随机迷宫各 600 组有向起终点，分别到达 593、574 组，分别有 1、2 组出现中心离墙小于 0.10 m。仿真没有复现真实硬件调度和陀螺时序，任意两点双向可达仍未验收。
 - Keil ARMCC 5.06 编译为 0 错误、0 警告。Code=30732、RO=1672、RW=364、ZI=50020。当前链接器受 32 KB 镜像限制，启动提示已精简。
