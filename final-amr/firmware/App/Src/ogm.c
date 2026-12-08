@@ -277,14 +277,15 @@ bool amr_map_segment_free(const AmrMap *map, float x0, float y0, float x1, float
     }
     int i0 = idx_of(cx, cy);
     int d0 = map->dist[i0];
-    if (map->lo[i0] >= -5 || d0 == OCC_CM || d0 <= 14) {
+    if (map->lo[i0] >= -5 || d0 == OCC_CM || d0 <= 11) {
         return false;
     }
 
-    /* Monotonic clearance ratchet: permits an off-centre rover to look ahead
-     * back to the corridor centreline, while locking to > 26 cm once clearance
-     * rises so corner-cutting stays strictly blocked. */
-    int req = (d0 >= 27) ? 27 : ((d0 > 17) ? (d0 - 2) : 15);
+    /* Monotonic clearance ratchet: permits an off-centre rover (down to
+     * RELAXED_CLEAR_CM = 12 cm) to look ahead back to the corridor centreline,
+     * while locking to > 26 cm once clearance rises so corner-cutting stays
+     * strictly blocked. */
+    int req = (d0 >= 27) ? 27 : ((d0 > 14) ? (d0 - 2) : 12);
     float dx = x1 - x0;
     float dy = y1 - y0;
     float len = amr_hypotf(dx, dy);

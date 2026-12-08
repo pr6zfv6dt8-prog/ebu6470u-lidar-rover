@@ -126,11 +126,15 @@ static bool plan_with_frontier(AmrMission *m, float tx, float ty)
                                    tx, ty, has_prev, prev_x, prev_y, &m->path)) {
         return false;
     }
-    /* Skip snapped start cell path[0] when direct sight to path[1] is clear so
-     * mid-run replans do not spin sideways/backward to chase our current cell. */
+    /* Skip snapped start cell path[0] when direct sight to path[1] is clear or
+     * we are already standing inside path[0]'s cell so mid-run replans never
+     * spin sideways/backward to chase our current cell. */
     m->path_idx = (m->path.count > 1u &&
-                   amr_map_segment_free(&m->map, m->pose.x, m->pose.y,
-                                        m->path.x[1], m->path.y[1])) ? 1u : 0u;
+                   (amr_map_segment_free(&m->map, m->pose.x, m->pose.y,
+                                         m->path.x[1], m->path.y[1]) ||
+                    dist_pose(m->pose.x, m->pose.y, m->path.x[0], m->path.y[0]) < 0.16f))
+                      ? 1u
+                      : 0u;
     ++m->replans;
     return true;
 }
@@ -150,7 +154,7 @@ static bool path_target(AmrMission *m, float *tx, float *ty)
             ++m->path_idx;
             continue;
         }
-        if (d < 0.24f) {
+        if (d < 0.28f) {
             float sx = m->path.x[m->path_idx + 1u] - wx;
             float sy = m->path.y[m->path_idx + 1u] - wy;
             if ((m->pose.x - wx) * sx + (m->pose.y - wy) * sy > 0.003f) {
@@ -161,12 +165,21 @@ static bool path_target(AmrMission *m, float *tx, float *ty)
         break;
     }
 
-    /* Look ahead only when the shortcut leaves adequate wall clearance. */
+    /* Look ahead along the next few vertices (up to +4 steps / 0.54 m) and pick
+     * the furthest one with a clear, ratchet-safe line of sight. Scanning past
+     * a single off-axis recovery vertex prevents spinning sideways in corners. */
     uint16_t j = m->path_idx;
-    while (j + 1u < m->path.count &&
-           dist_pose(m->pose.x, m->pose.y, m->path.x[j], m->path.y[j]) < 0.50f &&
-           amr_map_segment_free(&m->map, m->pose.x, m->pose.y, m->path.x[j + 1u], m->path.y[j + 1u])) {
-        ++j;
+    uint16_t max_k = m->path_idx + 4u;
+    if (max_k >= m->path.count) {
+        max_k = (uint16_t)(m->path.count - 1u);
+    }
+    for (uint16_t k = (uint16_t)(m->path_idx + 1u); k <= max_k; ++k) {
+        if (dist_pose(m->pose.x, m->pose.y, m->path.x[k], m->path.y[k]) > 0.54f) {
+            break;
+        }
+        if (amr_map_segment_free(&m->map, m->pose.x, m->pose.y, m->path.x[k], m->path.y[k])) {
+            j = k;
+        }
     }
     *tx = m->path.x[j];
     *ty = m->path.y[j];
@@ -321,7 +334,8 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
                            : 0.0f;
     bool reactive_replan = false;
     bool pivoting = (m->path.count > 0 && amr_absf(m->last_cmd.v) < 0.05f && front > AMR_FRONT_STOP_M);
-    bool turning = (m->path.count > 0 && amr_absf(m->last_cmd.w) > 0.60f && front > AMR_FRONT_STOP_M);
+    bool turning = (m->path.count > 0 && amr_absf(m->last_cmd.w) > 0.35f && front > AMR_FRONT_STOP_M);
+    bool side_opening = (left > 0.55f || right > 0.55f);
     if (m->path.count > 0 && do_map) {
         if (!active_clear && m->replan_timer >= 1.20f) {
             reactive_replan = true;
@@ -331,6 +345,11 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
                 (!endpoint_has_unknown(m) || (m->path.count >= 5u && end_remain < 0.35f))) {
                 reactive_replan = true;
             } else if (m->replan_timer >= 1.50f && goal_known_free(m, target_x, target_y)) {
+                reactive_replan = true;
+            } else if (!turning && side_opening && m->replan_timer >= 1.20f) {
+                /* Side intersection just opened while cruising straight: replan
+                 * promptly so we turn into goal-ward doorways instead of
+                 * overshooting into a straight-ahead dead-end pocket. */
                 reactive_replan = true;
             }
         }
@@ -345,7 +364,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
         } else if (turning && active_clear && end_remain >= 0.40f && m->replan_timer < 4.5f) {
             periodic_replan = false;
         } else if (active_clear && endpoint_has_unknown(m) && end_remain >= 0.40f &&
-                   m->replan_timer < 3.2f) {
+                   !side_opening && m->replan_timer < 3.2f) {
             periodic_replan = false;
         }
     }

@@ -456,11 +456,17 @@ static void navigation_service(bool planning)
     uint32_t now = HAL_GetTick();
     if (!started) return;
     if (planning) {
-        if (forward_clear() && mission.dbg_front > 0.40f &&
-            nav_cmd.v > 0.05f && amr_absf(nav_cmd.w) < 0.65f) {
-            float cap = (mission.dbg_front > 0.52f) ? 0.34f : 0.26f;
+        /* Only keep rolling during a ~0.5 s STM32 replan when inside a clear,
+         * wall-bounded straight corridor. At open intersections (left/right >
+         * 0.55 m), near a corner wall (< 0.24 m), or while curving (|w| >= 0.35),
+         * pause cleanly so we never overshoot a doorway or drift into an inner corner. */
+        if (forward_clear() && mission.dbg_front > 0.50f &&
+            mission.dbg_left > 0.24f && mission.dbg_right > 0.24f &&
+            mission.dbg_left < 0.55f && mission.dbg_right < 0.55f &&
+            nav_cmd.v > 0.05f && amr_absf(nav_cmd.w) < 0.35f) {
+            float cap = (mission.dbg_front > 0.62f) ? 0.30f : 0.24f;
             if (nav_cmd.v > cap) nav_cmd.v = cap;
-            nav_cmd.w = amr_clampf(nav_cmd.w, -0.35f, 0.35f);
+            nav_cmd.w = amr_clampf(nav_cmd.w, -0.25f, 0.25f);
             navigation_paused = false;
         } else {
             amr_motor_hold();

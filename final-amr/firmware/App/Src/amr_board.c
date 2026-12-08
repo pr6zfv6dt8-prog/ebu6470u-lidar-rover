@@ -79,7 +79,7 @@ static char *put_fixed(char *out, char *end, float value, unsigned decimals)
 
 void amr_vcp_printf(const char *format, ...)
 {
-    char line[320];
+    char line[384];
     char *out = line;
     char *end = line + sizeof line - 1;
     va_list args;

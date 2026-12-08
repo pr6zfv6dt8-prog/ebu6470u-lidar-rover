@@ -510,6 +510,43 @@ int main(void)
     check(mission.replans == repl_react_before,
           "turning defers non-emergency reactive replan on a clear path");
 
+    /* Side corridor opening while cruising straight triggers prompt replan so
+     * we turn into goal-ward doorways instead of overshooting into dead ends. */
+    amr_mission_init(&mission, &(AmrPose){2.35f, 3.15f, 0.0f}, &(AmrPose){2.45f, 1.75f, 0.0f});
+    mark_free_box(&mission.map, 1.40f, 3.00f, 2.85f, 3.45f);
+    mission.map_updates = 20;
+    mission.path.count = 4;
+    mission.path.x[0] = 2.35f; mission.path.y[0] = 3.15f;
+    mission.path.x[1] = 2.55f; mission.path.y[1] = 3.15f;
+    mission.path.x[2] = 2.75f; mission.path.y[2] = 3.15f;
+    mission.path.x[3] = 2.95f; mission.path.y[3] = 3.15f;
+    mission.path_idx = 1;
+    mission.replan_now = false;
+    mission.last_cmd = (AmrCmd){ 0.35f, 0.0f };
+    mission.replan_timer = 1.30f;
+    mission.map_timer = 0.10f;
+    AmrClearance side_open_sweep;
+    memset(&side_open_sweep, 0, sizeof(side_open_sweep));
+    side_open_sweep.front = 1.00f;
+    side_open_sweep.left = 0.30f;
+    side_open_sweep.right = 0.90f;
+    uint16_t repl_side_before = mission.replans;
+    (void)amr_mission_step_with_clearance(&mission, NULL, 0, &side_open_sweep, AMR_CTRL_DT);
+    check(mission.replans == repl_side_before + 1,
+          "side opening triggers prompt replan while cruising straight");
+
+    /* 90-degree goal-ward doorway beats straight-ahead dead-end frontier even
+     * when previous-frontier hysteresis favours continuing straight. */
+    amr_map_reset(&map);
+    mark_free_box(&map, 1.40f, 3.05f, 2.85f, 3.45f);
+    mark_free_box(&map, 2.15f, 2.75f, 2.25f, 3.45f);
+    amr_map_rebuild_distance(&map);
+    AmrPath door_path;
+    int door_ok = amr_plan_maze_path_guided(&map, 2.45f, 3.15f, 0.0f,
+                                            2.45f, 1.75f, true, 3.05f, 3.15f, &door_path);
+    check(door_ok && door_path.count > 1 && door_path.y[door_path.count - 1] < 2.95f,
+          "90-degree goal-ward doorway beats straight pocket despite previous hysteresis");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }
