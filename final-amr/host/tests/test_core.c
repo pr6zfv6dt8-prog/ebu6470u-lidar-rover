@@ -593,6 +593,42 @@ int main(void)
     check(stayed_centred,
           "unmapped outer arena boundary keeps perimeter path centred instead of bending into wall");
 
+    /* Small 5 cm wall-noise bump along one side of a straight corridor must not
+     * induce a 1-cell sideways zig-zag detent in A*. */
+    amr_map_reset(&map);
+    mark_free_box(&map, 0.05f, 0.65f, 0.80f, 2.50f);
+    for (int y = 0; y < AMR_MAP_H; ++y) {
+        float wx, wy;
+        amr_map_cell_to_xy(0, y, &wx, &wy);
+        if (wy >= 0.80f && wy <= 2.50f) {
+            int cx_w, cy_w;
+            if (amr_map_xy_to_cell(0.02f, wy, &cx_w, &cy_w)) {
+                map.lo[cy_w * AMR_MAP_W + cx_w] = AMR_LO_MAX;
+            }
+            if (amr_map_xy_to_cell(0.68f, wy, &cx_w, &cy_w)) {
+                map.lo[cy_w * AMR_MAP_W + cx_w] = AMR_LO_MAX;
+            }
+        }
+    }
+    /* One 10 cm noisy wall ripple protruding inward on the right at y=1.80 */
+    {
+        int cx_w, cy_w;
+        if (amr_map_xy_to_cell(0.55f, 1.80f, &cx_w, &cy_w)) {
+            map.lo[cy_w * AMR_MAP_W + cx_w] = AMR_LO_MAX;
+        }
+    }
+    amr_map_rebuild_distance(&map);
+    AmrPath straight_path;
+    int straight_ok = amr_plan_path(&map, 0.35f, 1.33f, 0.35f, 2.17f, false, &straight_path);
+    int no_zigzag = straight_ok && straight_path.count >= 4;
+    for (uint16_t i = 0; no_zigzag && i < straight_path.count; ++i) {
+        if (fabsf(straight_path.x[i] - 0.35f) > 0.05f) {
+            no_zigzag = 0;
+        }
+    }
+    check(no_zigzag,
+          "small single-side wall ripple does not cause 1-cell sideways A* zig-zag");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

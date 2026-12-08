@@ -85,7 +85,9 @@ static int nav_clearance_penalty(const AmrMap *map, int nx, int ny)
         return 0;
     }
     clr = map->dist[fy * AMR_MAP_W + fx];
-    return (clr < CENTER_CLEAR_CM) ? (CENTER_CLEAR_CM - clr) * 3 : 0;
+    /* Gentle 1x slope above RELAXED_CLEAR_CM prevents 1-cell sideways zig-zags
+     * around 5 cm wall-noise ripples while still strongly blocking corner cuts. */
+    return (clr < CENTER_CLEAR_CM) ? (CENTER_CLEAR_CM - clr) : 0;
 }
 
 static bool coarse_cell(const AmrMap *map, int nx, int ny, bool allow_unknown)
