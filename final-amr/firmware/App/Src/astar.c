@@ -27,8 +27,10 @@ int amr_plan_diag = 0;
 #define UNKNOWN_COST 30
 
 static uint16_t g_score[NAV_N];
+static uint16_t geo_g[NAV_N];
 static uint16_t parent[NAV_N];
 static uint16_t heap[HEAP_MAX];
+static uint8_t first_dir[NAV_N];
 static uint8_t closed[(NAV_N + 7) / 8];
 static bool relaxed_mode;
 
@@ -212,11 +214,14 @@ static bool search(const AmrMap *map, int start, int target, bool stop_at_target
 
     for (int i = 0; i < NAV_N; ++i) {
         g_score[i] = INF_G;
+        geo_g[i] = INF_G;
         parent[i] = 0xFFFF;
+        first_dir[i] = 255u;
     }
     memset(closed, 0, sizeof(closed));
 
     g_score[start] = 0;
+    geo_g[start] = 0;
     heap_push(gnx, gny, &heap_size, (uint16_t)start);
 
     while (heap_size > 0) {
@@ -266,7 +271,9 @@ static bool search(const AmrMap *map, int start, int target, bool stop_at_target
             ng = (int)g_score[cur] + cost[k] + extra;
             if (ng < (int)g_score[ai]) {
                 g_score[ai] = (uint16_t)ng;
+                geo_g[ai] = (uint16_t)((int)geo_g[cur] + cost[k]);
                 parent[ai] = (uint16_t)cur;
+                first_dir[ai] = (cur == start) ? (uint8_t)k : first_dir[cur];
                 heap_push(gnx, gny, &heap_size, (uint16_t)ai);
             }
         }
@@ -293,14 +300,41 @@ static int find_start(const AmrMap *map, float sx, float sy)
     return -1;
 }
 
+typedef struct {
+    int start;
+    bool has_heading;
+    float heading;
+    bool has_prev;
+    float prev_x;
+    float prev_y;
+} FrontierCtx;
+
 static float frontier_path_m(float x, float y, const void *context)
 {
-    int start = *(const int *)context;
+    static const float dir_ang[8] = {
+        0.0f, 3.14159265f, 1.57079633f, -1.57079633f,
+        0.78539816f, -0.78539816f, 2.35619449f, -2.35619449f
+    };
+    const FrontierCtx *ctx = (const FrontierCtx *)context;
     int node = nav_index(x, y);
-    if (node < 0 || node == start || !(closed[node >> 3] & (uint8_t)(1u << (node & 7)))) {
+    float d;
+    if (node < 0 || node == ctx->start || !(closed[node >> 3] & (uint8_t)(1u << (node & 7)))) {
         return -1.0f;
     }
-    return (float)g_score[node] * (NAV_RES / 10.0f);
+    /* Pure geometric path distance avoids inflating open straight corridors
+     * whose wall-distance map happens to quantise 5 cm closer to a wall. */
+    d = (float)geo_g[node] * (NAV_RES / 10.0f);
+    if (ctx->has_heading && first_dir[node] < 8u) {
+        float turn = amr_absf(amr_wrap_pi(dir_ang[first_dir[node]] - ctx->heading));
+        /* Account for the real time cost of rotating in place before moving. */
+        d += 0.35f * turn;
+    }
+    if (ctx->has_prev && amr_hypotf(x - ctx->prev_x, y - ctx->prev_y) < 0.45f) {
+        /* Mild hysteresis keeps the rover committed to its active frontier. */
+        d -= 0.25f;
+        if (d < 0.05f) d = 0.05f;
+    }
+    return d;
 }
 
 static bool write_path(int start, int target, float gx, float gy, AmrPath *path)
@@ -332,8 +366,9 @@ static bool write_path(int start, int target, float gx, float gy, AmrPath *path)
     return true;
 }
 
-static bool plan_route(const AmrMap *map, float sx, float sy, float gx, float gy,
-                       bool allow_unknown, bool explore, AmrPath *path)
+static bool plan_route(const AmrMap *map, float sx, float sy, bool has_heading, float heading,
+                       float gx, float gy, bool allow_unknown, bool explore,
+                       bool has_prev, float prev_x, float prev_y, AmrPath *path)
 {
     path->count = 0;
     int target = nav_index(gx, gy);
@@ -367,8 +402,9 @@ static bool plan_route(const AmrMap *map, float sx, float sy, float gx, float gy
 
     float fx;
     float fy;
+    FrontierCtx fctx = { start, has_heading, heading, has_prev, prev_x, prev_y };
     if (explore && amr_map_frontier_scored(map, sx, sy, gx, gy, frontier_path_m,
-                                           &start, &fx, &fy)) {
+                                           &fctx, &fx, &fy)) {
         int frontier = nav_index(fx, fy);
         nav_center(frontier % NAV_W, frontier / NAV_W, &fx, &fy);
         return write_path(start, frontier, fx, fy, path);
@@ -380,11 +416,21 @@ static bool plan_route(const AmrMap *map, float sx, float sy, float gx, float gy
 bool amr_plan_path(const AmrMap *map, float sx, float sy, float gx, float gy,
                    bool allow_unknown, AmrPath *path)
 {
-    return plan_route(map, sx, sy, gx, gy, allow_unknown, false, path);
+    return plan_route(map, sx, sy, false, 0.0f, gx, gy, allow_unknown, false,
+                      false, 0.0f, 0.0f, path);
 }
 
 bool amr_plan_maze_path(const AmrMap *map, float sx, float sy, float gx, float gy,
                        AmrPath *path)
 {
-    return plan_route(map, sx, sy, gx, gy, false, true, path);
+    return plan_route(map, sx, sy, false, 0.0f, gx, gy, false, true,
+                      false, 0.0f, 0.0f, path);
+}
+
+bool amr_plan_maze_path_guided(const AmrMap *map, float sx, float sy, float heading,
+                               float gx, float gy, bool has_prev, float prev_x, float prev_y,
+                               AmrPath *path)
+{
+    return plan_route(map, sx, sy, true, heading, gx, gy, false, true,
+                      has_prev, prev_x, prev_y, path);
 }

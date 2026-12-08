@@ -49,12 +49,9 @@ void amr_mission_set_odom(AmrMission *m, const AmrPose *odom)
     m->odom = *odom;
 }
 
-static bool path_reaches_target_clear(const AmrMission *m, float gx, float gy)
+static bool path_remaining_clear(const AmrMission *m)
 {
     if (m->path.count == 0 || m->path_idx >= m->path.count) return false;
-    if (dist_pose(m->path.x[m->path.count - 1], m->path.y[m->path.count - 1], gx, gy) >= AMR_GOAL_TOL_M) {
-        return false;
-    }
     for (uint16_t i = m->path_idx; i < m->path.count; ++i) {
         int cx, cy;
         if (!amr_map_xy_to_cell(m->path.x[i], m->path.y[i], &cx, &cy)) return false;
@@ -67,12 +64,50 @@ static bool path_reaches_target_clear(const AmrMission *m, float gx, float gy)
     return true;
 }
 
+static bool path_reaches_target_clear(const AmrMission *m, float gx, float gy)
+{
+    if (m->path.count == 0 || m->path_idx >= m->path.count) return false;
+    if (dist_pose(m->path.x[m->path.count - 1], m->path.y[m->path.count - 1], gx, gy) >= AMR_GOAL_TOL_M) {
+        return false;
+    }
+    return path_remaining_clear(m);
+}
+
+static bool goal_known_free(const AmrMission *m, float gx, float gy)
+{
+    int cx, cy;
+    return amr_map_xy_to_cell(gx, gy, &cx, &cy) && amr_map_cell_known_free(&m->map, cx, cy);
+}
+
+static bool endpoint_has_unknown(const AmrMission *m)
+{
+    int cx, cy;
+    if (m->path.count == 0) return false;
+    if (!amr_map_xy_to_cell(m->path.x[m->path.count - 1], m->path.y[m->path.count - 1], &cx, &cy)) {
+        return false;
+    }
+    for (int dy = -4; dy <= 4; ++dy) {
+        for (int dx = -4; dx <= 4; ++dx) {
+            int nx = cx + dx;
+            int ny = cy + dy;
+            if (!amr_map_inside(nx, ny)) continue;
+            int8_t v = m->map.lo[ny * AMR_MAP_W + nx];
+            if (v > -6 && v < 8) return true;
+        }
+    }
+    return false;
+}
+
 static bool plan_with_frontier(AmrMission *m, float tx, float ty)
 {
+    bool has_prev = (m->path.count > 0);
+    float prev_x = has_prev ? m->path.x[m->path.count - 1] : 0.0f;
+    float prev_y = has_prev ? m->path.y[m->path.count - 1] : 0.0f;
     amr_service_work(true);
     amr_map_rebuild_distance(&m->map);
     m->path_idx = 0;
-    if (!amr_plan_maze_path(&m->map, m->pose.x, m->pose.y, tx, ty, &m->path)) {
+    if (!amr_plan_maze_path_guided(&m->map, m->pose.x, m->pose.y, m->pose.theta,
+                                   tx, ty, has_prev, prev_x, prev_y, &m->path)) {
         return false;
     }
     ++m->replans;
@@ -94,7 +129,7 @@ static bool path_target(AmrMission *m, float *tx, float *ty)
     /* Look ahead only when the shortcut leaves adequate wall clearance. */
     uint16_t j = m->path_idx;
     while (j + 1u < m->path.count &&
-           dist_pose(m->pose.x, m->pose.y, m->path.x[j], m->path.y[j]) < 0.50f &&
+           dist_pose(m->pose.x, m->pose.y, m->path.x[j], m->path.y[j]) < 0.56f &&
            amr_map_segment_free(&m->map, m->pose.x, m->pose.y, m->path.x[j + 1u], m->path.y[j + 1u])) {
         ++j;
     }
@@ -225,28 +260,48 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     }
 
     /* Planning. Give the first scans time to land: planning on an empty map
-     * produces a straight line through unmapped walls. Keep following a clear
-     * path that already reaches the goal instead of stopping every 2.5 s. */
+     * produces a straight line through unmapped walls. Commit to a clear active
+     * frontier until it is blocked, explored, nearly reached, or the actual goal
+     * enters known free space — this eliminates 2.5 s frontier ping-ponging. */
     float target_x = (m->state == AMR_STATE_RETURN) ? m->start.x : m->goal.x;
     float target_y = (m->state == AMR_STATE_RETURN) ? m->start.y : m->goal.y;
+    bool reaches_goal = path_reaches_target_clear(m, target_x, target_y);
+    bool active_clear = (m->path.count > 0) && path_remaining_clear(m);
+    float end_remain = (m->path.count > 0)
+                           ? dist_pose(m->pose.x, m->pose.y,
+                                       m->path.x[m->path.count - 1], m->path.y[m->path.count - 1])
+                           : 0.0f;
+    bool reactive_replan = false;
+    bool pivoting = (m->path.count > 0 && amr_absf(m->last_cmd.v) < 0.05f && front > AMR_FRONT_STOP_M);
+    if (m->path.count > 0 && do_map) {
+        if (!active_clear && m->replan_timer >= 0.30f) {
+            reactive_replan = true;
+        } else if (!reaches_goal && !pivoting) {
+            if (m->replan_timer >= 0.80f &&
+                (!endpoint_has_unknown(m) || end_remain < 0.40f)) {
+                reactive_replan = true;
+            } else if (m->replan_timer >= 1.20f && goal_known_free(m, target_x, target_y)) {
+                reactive_replan = true;
+            }
+        }
+    }
     bool periodic_replan = (m->replan_timer >= AMR_REPLAN_PERIOD);
     if (periodic_replan) {
-        if (path_reaches_target_clear(m, target_x, target_y)) {
+        if (reaches_goal) {
             m->replan_timer = 0.0f;
             periodic_replan = false;
-        } else if (m->path.count > 0 && amr_absf(m->last_cmd.v) < 0.05f && front > AMR_FRONT_STOP_M) {
+        } else if (pivoting) {
+            periodic_replan = false;
+        } else if (active_clear && endpoint_has_unknown(m) && end_remain >= 0.40f &&
+                   m->replan_timer < 6.0f) {
             periodic_replan = false;
         }
     }
-    bool need_plan = ((m->path.count == 0) || m->replan_now || periodic_replan) &&
+    bool need_plan = ((m->path.count == 0) || m->replan_now || reactive_replan || periodic_replan) &&
                      (m->map_updates >= 10u);
 
-    if (m->path.count > 0 && m->path_idx + 1 >= m->path.count) {
-        float remain = dist_pose(m->pose.x, m->pose.y,
-                                 m->path.x[m->path.count - 1], m->path.y[m->path.count - 1]);
-        if (remain < AMR_WAYPOINT_TOL_M) {
-            need_plan = true;
-        }
+    if (m->path.count > 0 && m->path_idx + 1 >= m->path.count && end_remain < AMR_WAYPOINT_TOL_M) {
+        need_plan = true;
     }
 
     if (need_plan) {
@@ -319,9 +374,17 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
                 best_angle = angle;
             }
         }
-        cmd.w = amr_clampf(2.2f * best_angle, -1.0f, 1.0f);
+        float w = 0.0f;
+        if (best_score > -1.0e8f) {
+            w = amr_clampf(2.2f * best_angle, -1.4f, 1.4f);
+            if (amr_absf(w) < 0.65f) {
+                float dir = (best_angle > 0.05f) ? 1.0f : ((best_angle < -0.05f) ? -1.0f : (left >= right ? 1.0f : -1.0f));
+                w = 0.65f * dir;
+            }
+        }
+        cmd.w = w;
         m->block_timer += dt;
-        if (m->block_timer > 1.5f) {
+        if (m->block_timer > 0.8f) {
             m->block_timer = 0.0f;
             m->replan_now = true;
         }
@@ -334,12 +397,16 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     float v_des = 1.8f * end_dist + 0.10f;
     float v_cap = AMR_V_MAX;
     float abs_err = amr_absf(heading_error);
-    if (abs_err > 0.55f) {
+    bool open_curve = (clearance.front > 0.46f && clearance.left > 0.25f && clearance.right > 0.25f);
+    float stop_err = open_curve ? 0.85f : 0.55f;
+    if (abs_err > stop_err) {
         /* Pivot cleanly inside the corridor centreline instead of carrying
          * high forward speed diagonally into corner walls. */
         v_cap = 0.0f;
     } else if (abs_err > 0.18f) {
-        v_cap *= 1.0f - 0.65f * ((abs_err - 0.18f) / 0.37f);
+        float frac = (abs_err - 0.18f) / (stop_err - 0.18f);
+        float min_frac = open_curve ? 0.26f : 0.35f;
+        v_cap *= 1.0f - (1.0f - min_frac) * frac;
     }
     if (v_des > v_cap) {
         v_des = v_cap;

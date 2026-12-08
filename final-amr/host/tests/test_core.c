@@ -324,6 +324,43 @@ int main(void)
     check(sharp_turn.v == 0.0f && sharp_turn.w > 0.0f,
           "sharp corner heading error stops forward motion to pivot in place");
 
+    /* Heading-guided frontier scoring: rover in a walled E-W corridor at (1.05, 3.15)
+     * facing +x (0 rad) with symmetric open frontiers east (x=1.80) and west (x=0.35)
+     * must continue east instead of doing a 180-degree U-turn. */
+    amr_map_reset(&map);
+    for (int y = 0; y < AMR_MAP_H; ++y) {
+        for (int x = 0; x < AMR_MAP_W; ++x) {
+            float wx, wy;
+            amr_map_cell_to_xy(x, y, &wx, &wy);
+            if (wx >= 0.30f && wx <= 1.85f &&
+                ((wy >= 2.80f && wy <= 2.90f) || (wy >= 3.40f && wy <= 3.50f))) {
+                map.lo[y * AMR_MAP_W + x] = AMR_LO_MAX;
+            }
+        }
+    }
+    mark_free_box(&map, 0.35f, 1.80f, 2.91f, 3.39f);
+    amr_map_rebuild_distance(&map);
+    ok = amr_plan_maze_path_guided(&map, 1.05f, 3.15f, 0.0f, 1.05f, 1.75f,
+                                   false, 0.0f, 0.0f, &path);
+    check(ok && path.count > 1 && path.x[path.count - 1] > 1.20f,
+          "heading-guided frontier continues forward instead of U-turning at startup");
+
+    /* Near-wall escape with measured opening must output non-deadband turn rate. */
+    mission.pose = (AmrPose){ 1.19f, 1.54f, -0.48f };
+    mission.odom = mission.pose;
+    mission.last_odom = mission.pose;
+    mission.path.count = 1;
+    mission.path.x[0] = 1.35f;
+    mission.path.y[0] = 1.48f;
+    mission.path_idx = 0;
+    AmrClearance wall_sweep = {0};
+    amr_clearance_observe(&wall_sweep, 0.0f, 0.25f);
+    amr_clearance_observe(&wall_sweep, -0.04f, 0.43f);
+    amr_clearance_observe(&wall_sweep, -1.57f, 0.43f);
+    AmrCmd wall_turn = amr_mission_step_with_clearance(&mission, NULL, 0, &wall_sweep, AMR_CTRL_DT);
+    check(wall_turn.v == 0.0f && fabsf(wall_turn.w) >= 0.64f,
+          "near-wall escape enforces non-deadband rotation instead of stalling");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

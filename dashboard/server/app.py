@@ -814,7 +814,7 @@ class RoverHub:
 
     # ------------------- Echo-Verified Command Sequencer -------------------
 
-    async def send_command_wait_ack(self, cmd: str, ack_prefix: str, timeout: float = 2.5) -> bool:
+    async def send_command_wait_ack(self, cmd: str, ack_prefix: str, timeout: float = 5.0) -> bool:
         self.expected_ack_prefix = ack_prefix
         self.last_ack_event = asyncio.Event()
         await self.broadcast({"type": "terminal", "dir": "tx", "line": cmd})
@@ -911,7 +911,7 @@ class RoverHub:
                         "detail": f"正在发送 `{cmd}`，等待 `{ack}` 回显...",
                     }
                 )
-                ok = await self.send_command_wait_ack(cmd, ack, timeout=3.0)
+                ok = await self.send_command_wait_ack(cmd, ack, timeout=5.0)
                 if not ok:
                     await self.broadcast(
                         {

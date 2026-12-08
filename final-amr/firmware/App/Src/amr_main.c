@@ -411,7 +411,7 @@ static void drive_sample(uint32_t now)
         return;
     }
     if (cmd.v > nav_v_ramp) {
-        nav_v_ramp += 1.60f * dt;
+        nav_v_ramp += 2.40f * dt;
         if (nav_v_ramp > cmd.v) nav_v_ramp = cmd.v;
         cmd.v = nav_v_ramp;
     } else {
@@ -456,10 +456,10 @@ static void navigation_service(bool planning)
     uint32_t now = HAL_GetTick();
     if (!started) return;
     if (planning) {
-        if (forward_clear() && mission.dbg_front > 0.48f &&
-            nav_cmd.v > 0.05f && amr_absf(nav_cmd.w) < 0.45f) {
+        if (forward_clear() && mission.dbg_front > 0.40f &&
+            nav_cmd.v > 0.05f && amr_absf(nav_cmd.w) < 0.65f) {
             if (nav_cmd.v > 0.26f) nav_cmd.v = 0.26f;
-            nav_cmd.w = 0.0f;
+            nav_cmd.w = amr_clampf(nav_cmd.w, -0.35f, 0.35f);
             navigation_paused = false;
         } else {
             amr_motor_hold();
@@ -1027,6 +1027,12 @@ static void mission_restart(float sx, float sy, float gx, float gy)
     AmrPose start = { sx, sy, 0.0f };
     AmrPose goal = { gx, gy, 0.0f };
 
+    /* If the rover is seated motionless when S x y arrives, snap out any
+     * gyro bias polluted while carrying the robot during power-on. */
+    if (imu_configured && wheels_still && amr_absf(imu.gyro_dps[2]) < 5.0f) {
+        imu.bias_dps = imu.gyro_dps[2];
+        imu_gz_dps = 0.0f;
+    }
     amr_mission_init(&mission, &start, &goal);
     theta_ref = imu_theta;
     odom_pose.x = sx;
