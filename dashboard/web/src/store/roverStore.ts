@@ -215,6 +215,7 @@ class RoverWorldStore {
     showPpiScope: true,
     wallEditMode: false,
     startCell: [4, 0] as [number, number],
+    startHeadingDeg: 0 as number,
     goalCell: [0, 4] as [number, number],
     guard: {
       enabled: true,

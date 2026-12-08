@@ -37,7 +37,7 @@ void amr_bt_init(void);
 void amr_cmd_init_vcp(void);
 
 /* Drain the receiver, return one command per call (AMR_BT_NONE when idle). */
-AmrBtCommand amr_bt_poll(float *x, float *y);
+AmrBtCommand amr_bt_poll(float *x, float *y, float *z);
 
 void amr_bt_write(const char *text);
 void amr_bt_write_async(const char *text);

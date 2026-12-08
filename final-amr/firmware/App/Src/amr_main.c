@@ -912,24 +912,26 @@ static void oled_status(void)
     oled_flush_left = 8u;
 }
 
-/* Re-seat the run at a new start cell, keeping the arena frame. */
-static void mission_restart(float sx, float sy, float gx, float gy)
+/* Re-seat the run at a new start cell and initial heading (deg, 0=+x East,
+ * 90=+y North, 180=-x West, -90=-y South), keeping the arena frame. */
+static void mission_restart(float sx, float sy, float start_deg, float gx, float gy)
 {
-    AmrPose start = { sx, sy, 0.0f };
+    float rad = amr_wrap_pi(start_deg * 0.0174532925f);
+    AmrPose start = { sx, sy, rad };
     AmrPose goal = { gx, gy, 0.0f };
 
-    /* If the rover is seated motionless when S x y arrives, snap out any
+    /* If the rover is seated motionless when S x y [deg] arrives, snap out any
      * gyro bias polluted while carrying the robot during power-on. */
     if (imu_configured && wheels_still && amr_absf(imu.gyro_dps[2]) < 5.0f) {
         imu.bias_dps = imu.gyro_dps[2];
         imu_gz_dps = 0.0f;
     }
     amr_mission_init(&mission, &start, &goal);
-    theta_ref = imu_theta;
+    theta_ref = amr_wrap_pi(imu_theta - rad);
     odom_pose.x = sx;
     odom_pose.y = sy;
-    odom_pose.theta = 0.0f;
-    theta_prev = 0.0f;
+    odom_pose.theta = rad;
+    theta_prev = rad;
     map_pend_n = 0;
     map_pend_i = 0;
     navigation_paused = false;
@@ -961,7 +963,7 @@ int main(void)
     amr_knob_init();
     amr_safety_init();
 
-    mission_restart(START_X, START_Y, goal_x, goal_y);
+    mission_restart(START_X, START_Y, 0.0f, goal_x, goal_y);
     if (!amr_lidar_start()) panic("C1\r\n");
 
     imu_alive_at = HAL_GetTick();
@@ -979,7 +981,7 @@ int main(void)
 
     for (;;) {
         uint32_t now = HAL_GetTick();
-        float cx = 0.0f, cy = 0.0f;
+        float cx = 0.0f, cy = 0.0f, cz = 0.0f;
 
         amr_knob_step(now);
         service_sensors(now);
@@ -997,7 +999,7 @@ int main(void)
                           mission.state == AMR_STATE_FAULT,
                           amr_knob_errors() == 0u);
 
-        switch (amr_bt_poll(&cx, &cy)) {
+        switch (amr_bt_poll(&cx, &cy, &cz)) {
         case AMR_BT_GO:
             if (amr_estop_latched()) {
                 amr_vcp_write("ESTOP: X\r\n");
@@ -1019,12 +1021,12 @@ int main(void)
             }
             break;
         case AMR_BT_RESET:
-            mission_restart(odom_pose.x, odom_pose.y, goal_x, goal_y);
+            mission_restart(odom_pose.x, odom_pose.y, 0.0f, goal_x, goal_y);
             amr_vcp_write("BT: RESET\r\n");
             break;
         case AMR_BT_SET_START:
-            mission_restart(cx, cy, goal_x, goal_y);
-            amr_vcp_printf("BT: START %.2f,%.2f\r\n", cx, cy);
+            mission_restart(cx, cy, cz, goal_x, goal_y);
+            amr_vcp_printf("BT: START %.2f,%.2f,%.0f\r\n", cx, cy, cz);
             break;
         case AMR_BT_SET_GOAL:
             goal_x = cx;

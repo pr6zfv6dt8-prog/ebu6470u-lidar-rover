@@ -21,6 +21,7 @@ static bool mirror_on;
 static AmrBtCommand pending;
 static float pending_x;
 static float pending_y;
+static float pending_z;
 
 static void usart3_init(void)
 {
@@ -191,8 +192,16 @@ static void handle_line(const char *text)
         pending = AMR_BT_STOP;
     } else if (text[0] == 'R' || text[0] == 'r') {
         pending = AMR_BT_RESET;
-    } else if ((text[0] == 'S' || text[0] == 's') && parse_pair(text + 1, &pending_x, &pending_y)) {
-        pending = AMR_BT_SET_START;
+    } else if (text[0] == 'S' || text[0] == 's') {
+        const char *end = NULL;
+        float vx, vy, vz = 0.0f;
+        if (parse_float(text + 1, &vx, &end) && parse_float(end, &vy, &end)) {
+            (void)parse_float(end, &vz, NULL);
+            pending_x = vx;
+            pending_y = vy;
+            pending_z = vz;
+            pending = AMR_BT_SET_START;
+        }
     } else if ((text[0] == 'E' || text[0] == 'e') && parse_pair(text + 1, &pending_x, &pending_y)) {
         pending = AMR_BT_SET_GOAL;
     } else if (text[0] == 'F' || text[0] == 'f') {
@@ -249,7 +258,7 @@ static void handle_line(const char *text)
     }
 }
 
-AmrBtCommand amr_bt_poll(float *x, float *y)
+AmrBtCommand amr_bt_poll(float *x, float *y, float *z)
 {
     while (tail != head) {
         char c = ring[tail];
@@ -266,6 +275,8 @@ AmrBtCommand amr_bt_poll(float *x, float *y)
                 pending = AMR_BT_NONE;
                 *x = pending_x;
                 *y = pending_y;
+                if (z) *z = pending_z;
+                pending_z = 0.0f;
                 return out;
             }
             continue;

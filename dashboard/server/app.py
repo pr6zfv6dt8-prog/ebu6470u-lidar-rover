@@ -1087,7 +1087,8 @@ class RoverHub:
         if self.mode == "sim":
             if cmd.startswith("S "):
                 parts = cmd.split()
-                await self._send_sim_cmd(f"START {parts[1]} {parts[2]} 0", expected_lines=4)
+                deg = parts[3] if len(parts) >= 4 else "0"
+                await self._send_sim_cmd(f"START {parts[1]} {parts[2]} {deg}", expected_lines=4)
             elif cmd.startswith("E "):
                 parts = cmd.split()
                 await self._send_sim_cmd(f"GOAL {parts[1]} {parts[2]}", expected_lines=3)
@@ -1164,6 +1165,7 @@ class RoverHub:
         retain_map: bool,
         auto_return: Optional[bool] = None,
         keep_recording: bool = False,
+        start_theta_deg: float = 0.0,
     ) -> None:
         if self.seq_task and not self.seq_task.done():
             self.seq_task.cancel()
@@ -1182,7 +1184,9 @@ class RoverHub:
             self.live_seen_active = False
             steps: List[tuple[str, str, str]] = []
             if not retain_map:
-                steps.append((f"S {sx:.2f} {sy:.2f}", "BT: START", "设置起点与清图 (S)"))
+                deg_int = int(round(start_theta_deg))
+                s_cmd = f"S {sx:.2f} {sy:.2f} {deg_int}" if deg_int != 0 else f"S {sx:.2f} {sy:.2f}"
+                steps.append((s_cmd, "BT: START", "设置起点、朝向与清图 (S)"))
             steps.append((f"E {gx:.2f} {gy:.2f}", "BT: GOAL", "锁定目标格 (E)"))
             steps.append(("G", "BT: GO", "启动自主导航 (G)"))
 
@@ -1556,6 +1560,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     float(msg["gy"]),
                     bool(msg.get("retain_map", False)),
                     msg.get("auto_return") if "auto_return" in msg else None,
+                    start_theta_deg=float(msg.get("start_theta_deg", 0.0)),
                 )
 
             elif action == "emergency_stop":

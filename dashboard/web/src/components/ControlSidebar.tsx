@@ -36,6 +36,7 @@ export const ControlSidebar: React.FC = () => {
       sy,
       gx,
       gy,
+      start_theta_deg: ui.startHeadingDeg,
       retain_map: false,
       auto_return: ui.autoReturnOnDone,
     });
@@ -190,6 +191,40 @@ export const ControlSidebar: React.FC = () => {
                   ))}
                 </select>
               </div>
+            </div>
+          </div>
+
+          {/* Initial Heading Selector (S x y [deg]) */}
+          <div className="mb-2.5 bg-slate-950/75 border border-emerald-500/25 rounded-xl px-2.5 py-1.5">
+            <div className="flex items-center justify-between text-[10px] mb-1">
+              <span className="text-emerald-400 font-medium">起点摆车朝向 (S 初始航向)</span>
+              <span className="font-mono text-slate-400">{ui.startHeadingDeg}°</span>
+            </div>
+            <div className="grid grid-cols-4 gap-1 font-mono text-[11px]">
+              {(
+                [
+                  { deg: 0, label: '东 →' },
+                  { deg: 90, label: '北 ↑' },
+                  { deg: 180, label: '西 ←' },
+                  { deg: -90, label: '南 ↓' },
+                ] as const
+              ).map((opt) => {
+                const active = ui.startHeadingDeg === opt.deg;
+                return (
+                  <button
+                    key={opt.deg}
+                    type="button"
+                    onClick={() => roverStore.updateUi({ startHeadingDeg: opt.deg })}
+                    className={`py-1 rounded-lg border transition cursor-pointer ${
+                      active
+                        ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200 font-bold'
+                        : 'bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
