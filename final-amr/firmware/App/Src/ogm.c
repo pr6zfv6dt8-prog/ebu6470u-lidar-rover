@@ -464,7 +464,7 @@ static bool frontier_search(const AmrMap *map, float from_x, float from_y,
         float d = path_cost ? best_path : amr_hypotf(cx_w - from_x, cy_w - from_y);
         float dg = amr_hypotf(cx_w - goal_x, cy_w - goal_y);
         int eff_count = 3 + (count > 8 ? 8 : count);
-        float score = (float)eff_count / (0.5f + d + 1.35f * dg);
+        float score = (float)eff_count / (0.5f + d + 1.1f * dg);
         if (score > best_score) {
             best_score = score;
             *out_x = cx_w;
