@@ -419,7 +419,9 @@ static void drive_sample(uint32_t now)
     }
 
     cmd = amr_navigation_feedback_step(cmd, dth / dt, dt, &nav_yaw_trim);
-    mission.last_cmd = cmd;
+    /* Keep mission.last_cmd as the pure planner command (pre-motor-trim):
+     * straight-line wheel-bias trim (~-0.50 rad/s at 0.60 m/s) must NOT
+     * overwrite mission.last_cmd.w and falsely trip mission.c's turning guard. */
     {
         float left = cmd.v - cmd.w * AMR_WHEEL_BASE_M * 0.5f;
         float right = cmd.v + cmd.w * AMR_WHEEL_BASE_M * 0.5f;

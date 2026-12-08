@@ -55,6 +55,26 @@ static int nav_index(float x, float y)
     return ny * NAV_W + nx;
 }
 
+/* True when the map cell under this navigation cell is known free, or is a
+ * single-pixel ray-spacing gap bridged by >= 2 orthogonal known-free 5 cm cells. */
+static bool nav_cell_free(const AmrMap *map, int fx, int fy)
+{
+    int lo = map->lo[fy * AMR_MAP_W + fx];
+    if (lo <= -6) {
+        return true;
+    }
+    if (lo > AMR_LO_OCCUPIED) {
+        return false;
+    }
+    /* Only bridge a 1-pixel ray-spacing gap strictly sandwiched between two
+     * opposite known-free cells (L+R or U+D), never around an L-shaped corner. */
+    bool lr = (fx > 0 && map->lo[fy * AMR_MAP_W + (fx - 1)] < -5) &&
+              (fx + 1 < AMR_MAP_W && map->lo[fy * AMR_MAP_W + (fx + 1)] < -5);
+    bool ud = (fy > 0 && map->lo[(fy - 1) * AMR_MAP_W + fx] < -5) &&
+              (fy + 1 < AMR_MAP_H && map->lo[(fy + 1) * AMR_MAP_W + fx] < -5);
+    return lr || ud;
+}
+
 /* True when the map cell under this navigation cell has never been seen. */
 static bool nav_unknown(const AmrMap *map, int nx, int ny)
 {
@@ -68,7 +88,7 @@ static bool nav_unknown(const AmrMap *map, int nx, int ny)
     if (!amr_map_inside(fx, fy)) {
         return false;
     }
-    return map->lo[fy * AMR_MAP_W + fx] > -6;
+    return !nav_cell_free(map, fx, fy);
 }
 
 static int nav_clearance_penalty(const AmrMap *map, int nx, int ny)
@@ -106,7 +126,7 @@ static bool coarse_cell(const AmrMap *map, int nx, int ny, bool allow_unknown)
 
     lo = map->lo[fy * AMR_MAP_W + fx];
     if (lo > AMR_LO_OCCUPIED) return false;
-    if (lo > -6) return allow_unknown;
+    if (!nav_cell_free(map, fx, fy)) return allow_unknown;
     return map->dist[fy * AMR_MAP_W + fx] > clearance;
 }
 

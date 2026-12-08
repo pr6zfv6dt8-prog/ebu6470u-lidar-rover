@@ -629,6 +629,26 @@ int main(void)
     check(no_zigzag,
           "small single-side wall ripple does not cause 1-cell sideways A* zig-zag");
 
+    /* A single unseen 5 cm pixel gap between adjacent LiDAR rays down the centre
+     * of an open corridor must be bridged instead of forcing a sideways detour. */
+    {
+        int gx_gap, gy_gap;
+        if (amr_map_xy_to_cell(0.35f, 1.89f, &gx_gap, &gy_gap)) {
+            map.lo[gy_gap * AMR_MAP_W + gx_gap] = 0; /* unseen ray gap */
+        }
+        amr_map_rebuild_distance(&map);
+        AmrPath gap_path;
+        int gap_ok = amr_plan_path(&map, 0.35f, 1.33f, 0.35f, 2.17f, false, &gap_path);
+        int gap_straight = gap_ok && gap_path.count >= 4;
+        for (uint16_t i = 0; gap_straight && i < gap_path.count; ++i) {
+            if (fabsf(gap_path.x[i] - 0.35f) > 0.05f) {
+                gap_straight = 0;
+            }
+        }
+        check(gap_straight,
+              "single unseen LiDAR ray-gap pixel on corridor centre does not cause sideways detour");
+    }
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }
