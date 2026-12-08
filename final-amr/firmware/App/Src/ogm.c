@@ -190,9 +190,17 @@ void amr_map_rebuild_distance(AmrMap *map)
      * propagation around outer walls while cutting chamfer work by ~27%. */
     const int lo_b = 7;
     const int hi_b = AMR_MAP_W - 8;
+    const int left_a = (int)(-AMR_MAP_OX / AMR_MAP_RES + 0.5f);
+    const int bottom_a = (int)(-AMR_MAP_OY / AMR_MAP_RES + 0.5f);
+    const int cells_a = (int)(AMR_ARENA_SIZE_M / AMR_MAP_RES + 0.5f);
 
-    for (int i = 0; i < MAP_N; ++i) {
-        map->dist[i] = (map->lo[i] > AMR_LO_OCCUPIED) ? 0 : FAR_CM;
+    for (int y = 0; y < AMR_MAP_H; ++y) {
+        bool out_y = (y < bottom_a || y >= bottom_a + cells_a);
+        for (int x = 0; x < AMR_MAP_W; ++x) {
+            int i = idx_of(x, y);
+            bool out_a = (out_y || x < left_a || x >= left_a + cells_a) && (map->lo[i] >= -5);
+            map->dist[i] = (out_a || map->lo[i] > AMR_LO_OCCUPIED) ? 0 : FAR_CM;
+        }
     }
 
     for (int y = lo_b; y <= hi_b; ++y) {
@@ -340,7 +348,7 @@ static bool cell_frontier(const AmrMap *map, int cx, int cy)
     for (int k = 0; k < 4; ++k) {
         int x = cx + nx[k];
         int y = cy + ny[k];
-        if (!amr_map_inside(x, y)) {
+        if (x < left || x >= left + cells || y < bottom || y >= bottom + cells) {
             continue;
         }
         int8_t v = map->lo[idx_of(x, y)];
