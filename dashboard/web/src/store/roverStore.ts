@@ -197,6 +197,8 @@ class RoverWorldStore {
     startSetSinceConnect: false,
     autoMapOnDone: true,
     autoMapLivePoll: false,
+    autoReturnOnDone: true,
+    legLabel: 'idle' as 'idle' | 'outbound' | 'return',
     telemetrySilenceS: 0,
     ports: [] as { port: string; desc: string }[],
     sessions: [] as { name: string; size_kb: number; mtime: string }[],
@@ -463,6 +465,8 @@ class RoverWorldStore {
           startSetSinceConnect: msg.start_set_since_connect,
           autoMapOnDone: msg.auto_map_on_done ?? true,
           autoMapLivePoll: msg.auto_map_live_poll ?? false,
+          autoReturnOnDone: msg.auto_return_on_done ?? true,
+          legLabel: msg.leg_label ?? 'idle',
           telemetrySilenceS: msg.telemetry_silence_s ?? 0,
           simSeed: msg.sim_seed,
           simSpeed: msg.sim_speed,
@@ -519,11 +523,13 @@ class RoverWorldStore {
       case 'handshake': {
         if (msg.stage === 'waiting' && msg.step === 1) {
           const isFresh = String(msg.cmd || '').startsWith('S ');
-          this.clearTrailAndHits(true);
           this.ui.completionSummary = null;
           if (isFresh) {
+            this.clearTrailAndHits(true);
             this.mapGrid.fill(0);
             this.mapVersion++;
+          } else if (this.ui.legLabel !== 'return') {
+            this.clearTrailAndHits(true);
           }
         }
         this.updateUi({ handshake: msg });
@@ -623,9 +629,10 @@ class RoverWorldStore {
           replans: frame.replans ?? 0,
         };
 
-        // Detect transition into DONE to trigger arrival summary card
-        const isNowDone = frame.state === 'DONE' && frame.run === 0;
-        if (isNowDone && this.wasRunning && this.travelAccumM > 0.12) {
+        // Detect transition into DONE to trigger arrival summary card (skip premature card while auto-return is pending)
+        const isNowDone = frame.state === 'DONE' && (frame.run === 0 || this.ui.mode === 'live');
+        const waitingAutoReturn = this.ui.autoReturnOnDone && this.ui.legLabel === 'outbound';
+        if (isNowDone && this.wasRunning && !waitingAutoReturn && this.travelAccumM > 0.12) {
           this.ui.completionSummary = {
             startCell: worldToCell(frame.start[0], frame.start[1]),
             goalCell: worldToCell(gx, gy),
@@ -639,10 +646,10 @@ class RoverWorldStore {
           };
           this.ui.handshake = {
             stage: 'idle',
-            detail: `已抵达目标格 (${worldToCell(gx, gy).join(',')}) · 用时 ${this.ui.metrics.elapsedS.toFixed(1)}s`,
+            detail: `${this.ui.legLabel === 'return' ? '往返完成，已返回' : '已抵达目标格'} (${worldToCell(gx, gy).join(',')}) · 用时 ${this.ui.metrics.elapsedS.toFixed(1)}s`,
           };
         }
-        this.wasRunning = frame.run === 1;
+        this.wasRunning = frame.run === 1 && frame.state !== 'DONE';
         this.ui.latestFrame = frame;
         this.emitUi(false);
         break;

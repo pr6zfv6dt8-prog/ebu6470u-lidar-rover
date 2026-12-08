@@ -241,6 +241,10 @@ class RoverHub:
         self.latest_frame: Optional[Dict[str, Any]] = None
         self.auto_map_on_done: bool = True
         self.auto_map_live_poll: bool = False
+        self.auto_return_on_done: bool = True
+        self.pending_return_xy: Optional[List[float]] = None
+        self.leg_label: str = "idle"  # 'idle' | 'outbound' | 'return'
+        self.live_seen_active: bool = False
         self.last_live_telemetry_at: Optional[float] = None
         self.last_auto_map_at: float = 0.0
         self.telemetry_silence_s: float = 0.0
@@ -397,9 +401,19 @@ class RoverHub:
                 await self.broadcast(msg, record=self.sim_running)
                 await self._check_guardrail(msg)
                 if not self.sim_running and self.run_started_at is not None:
-                    if msg.get("state") in ("DONE", "FAULT"):
+                    if msg.get("state") == "DONE" and self.auto_return_on_done and self.pending_return_xy is not None:
+                        ret_gx, ret_gy = self.pending_return_xy
+                        cur_sx, cur_sy = self.goal_xy
+                        self.pending_return_xy = None
                         self.run_started_at = None
+                        self.leg_label = "return"
+                        asyncio.create_task(self._auto_return_after_done(cur_sx, cur_sy, ret_gx, ret_gy))
+                    elif msg.get("state") in ("DONE", "FAULT"):
+                        self.pending_return_xy = None
+                        self.run_started_at = None
+                        self.leg_label = "idle"
                         self.stop_recording()
+                        await self.broadcast(self.status_snapshot())
 
     async def sim_loop(self) -> None:
         await self.ensure_sim_started()
@@ -611,6 +625,10 @@ class RoverHub:
 
     async def disconnect_serial(self) -> None:
         self.serial_stop_evt.set()
+        self.pending_return_xy = None
+        self.run_started_at = None
+        self.live_seen_active = False
+        self.leg_label = "idle"
         if self.bt_proc is not None:
             try:
                 if self.bt_proc.stdin:
@@ -818,13 +836,63 @@ class RoverHub:
             }
             self.latest_frame = frame
             if self.mode == "live":
-                await self.broadcast(frame, record=bool(amr["run"] == 1))
+                await self.broadcast(frame, record=bool(self.run_started_at is not None or amr["run"] == 1))
                 await self._check_guardrail(frame)
-                if amr["run"] == 0 and amr["state"] in ("DONE", "FAULT") and self.run_started_at:
-                    self.run_started_at = None
-                    self.stop_recording()
-                    if amr["state"] == "DONE" and self.auto_map_on_done and self.map_parse_mode is None:
-                        asyncio.create_task(self._auto_fetch_map_after_done())
+                if self.run_started_at is not None:
+                    if amr["run"] == 1 and amr["state"] not in ("DONE", "FAULT"):
+                        self.live_seen_active = True
+                    settled_done = self.live_seen_active or (time.time() - self.run_started_at) > 2.5
+                    if amr["state"] == "DONE" and settled_done:
+                        if self.auto_return_on_done and self.pending_return_xy is not None:
+                            ret_gx, ret_gy = self.pending_return_xy
+                            cur_sx, cur_sy = self.goal_xy
+                            self.pending_return_xy = None
+                            self.run_started_at = None
+                            self.live_seen_active = False
+                            self.leg_label = "return"
+                            asyncio.create_task(
+                                self._auto_return_after_done(cur_sx, cur_sy, ret_gx, ret_gy)
+                            )
+                        else:
+                            self.pending_return_xy = None
+                            self.run_started_at = None
+                            self.live_seen_active = False
+                            self.leg_label = "idle"
+                            if amr["run"] == 1:
+                                self._write_serial_raw("X")
+                            self.stop_recording()
+                            await self.broadcast(self.status_snapshot())
+                            if self.auto_map_on_done and self.map_parse_mode is None:
+                                asyncio.create_task(self._auto_fetch_map_after_done())
+                    elif amr["state"] == "FAULT" and settled_done:
+                        self.pending_return_xy = None
+                        self.run_started_at = None
+                        self.live_seen_active = False
+                        self.leg_label = "idle"
+                        self.stop_recording()
+                        await self.broadcast(self.status_snapshot())
+
+    async def _auto_return_after_done(self, sx: float, sy: float, gx: float, gy: float) -> None:
+        await self.broadcast(
+            {
+                "type": "handshake",
+                "stage": "waiting",
+                "step": 1,
+                "total": 2,
+                "cmd": f"E {gx:.2f} {gy:.2f}",
+                "detail": f"去程已到站 (DONE)！0.5s 后自动保留地图返程 → ({gx:.2f}, {gy:.2f})",
+            }
+        )
+        await self.broadcast(self.status_snapshot())
+        await asyncio.sleep(0.5)
+        if self.mode == "live" and not self.serial_connected:
+            self.leg_label = "idle"
+            self.stop_recording()
+            await self.broadcast(self.status_snapshot())
+            return
+        await self.dispatch_mission(
+            sx, sy, gx, gy, retain_map=True, auto_return=False, keep_recording=True
+        )
 
     async def _auto_fetch_map_after_done(self) -> None:
         await asyncio.sleep(0.6)
@@ -938,7 +1006,10 @@ class RoverHub:
     async def emergency_stop(self, reason: str = "手动触发急停 (X)") -> None:
         if self.seq_task and not self.seq_task.done():
             self.seq_task.cancel()
+        self.pending_return_xy = None
         self.run_started_at = None
+        self.live_seen_active = False
+        self.leg_label = "idle"
         if self.mode == "sim":
             self.sim_running = False
             await self._send_sim_cmd("STOP", expected_lines=2)
@@ -977,13 +1048,31 @@ class RoverHub:
             if diff > limit:
                 await self.emergency_stop(f"安全护栏触发：偏航角 {diff:.1f}° 超过阈值 {limit:.0f}°")
 
-    async def dispatch_mission(self, sx: float, sy: float, gx: float, gy: float, retain_map: bool) -> None:
+    async def dispatch_mission(
+        self,
+        sx: float,
+        sy: float,
+        gx: float,
+        gy: float,
+        retain_map: bool,
+        auto_return: Optional[bool] = None,
+        keep_recording: bool = False,
+    ) -> None:
         if self.seq_task and not self.seq_task.done():
             self.seq_task.cancel()
+
+        should_auto_return = (
+            bool(auto_return)
+            if auto_return is not None
+            else (self.auto_return_on_done and not retain_map)
+        )
 
         async def _sequence() -> None:
             self.start_xy = [round(sx, 2), round(sy, 2)]
             self.goal_xy = [round(gx, 2), round(gy, 2)]
+            self.pending_return_xy = [round(sx, 2), round(sy, 2)] if should_auto_return else None
+            self.leg_label = "return" if keep_recording else "outbound"
+            self.live_seen_active = False
             steps: List[tuple[str, str, str]] = []
             if not retain_map:
                 steps.append((f"S {sx:.2f} {sy:.2f}", "BT: START", "设置起点与清图 (S)"))
@@ -1003,6 +1092,11 @@ class RoverHub:
                 )
                 ok = await self.send_command_wait_ack(cmd, ack, timeout=5.0)
                 if not ok:
+                    self.pending_return_xy = None
+                    self.leg_label = "idle"
+                    if keep_recording:
+                        self.stop_recording()
+                    await self.broadcast(self.status_snapshot())
                     await self.broadcast(
                         {
                             "type": "handshake",
@@ -1019,15 +1113,23 @@ class RoverHub:
                 self.guard["ref_yaw_rad"] = float(self.latest_frame.get("pose", [0, 0, 0])[2])
             else:
                 self.guard["ref_yaw_rad"] = 0.0
-            tag = "retain" if retain_map else "fresh"
-            self.start_recording(tag)
+            if not keep_recording:
+                tag = "roundtrip" if should_auto_return else ("retain" if retain_map else "fresh")
+                self.start_recording(tag)
             if self.mode == "sim":
                 self.sim_running = True
+            await self.broadcast(self.status_snapshot())
+            if keep_recording:
+                detail = f"自动返程已启动（保留地图 E→G → ({gx:.2f}, {gy:.2f})）"
+            elif should_auto_return:
+                detail = "握手全部通过（去程建图 + 到站自动保留地图返程），导航运行中"
+            else:
+                detail = f"握手全部通过（{'保留地图续跑' if retain_map else '全新建图出发'}），导航运行中"
             await self.broadcast(
                 {
                     "type": "handshake",
                     "stage": "running",
-                    "detail": f"握手全部通过（{'保留地图续跑' if retain_map else '全新建图出发'}），导航运行中",
+                    "detail": detail,
                 }
             )
 
@@ -1216,6 +1318,8 @@ class RoverHub:
             "start_set_since_connect": self.start_set_since_connect,
             "auto_map_on_done": self.auto_map_on_done,
             "auto_map_live_poll": self.auto_map_live_poll,
+            "auto_return_on_done": self.auto_return_on_done,
+            "leg_label": self.leg_label,
             "telemetry_silence_s": self.telemetry_silence_s,
             "sim_seed": self.sim_seed,
             "sim_speed": self.sim_speed,
@@ -1332,6 +1436,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     float(msg["gx"]),
                     float(msg["gy"]),
                     bool(msg.get("retain_map", False)),
+                    msg.get("auto_return") if "auto_return" in msg else None,
                 )
 
             elif action == "emergency_stop":
@@ -1368,6 +1473,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     hub.auto_map_on_done = bool(msg["auto_map_on_done"])
                 if "auto_map_live_poll" in msg:
                     hub.auto_map_live_poll = bool(msg["auto_map_live_poll"])
+                if "auto_return_on_done" in msg:
+                    hub.auto_return_on_done = bool(msg["auto_return_on_done"])
                 await hub.broadcast(hub.status_snapshot())
 
             elif action == "sim_seed":

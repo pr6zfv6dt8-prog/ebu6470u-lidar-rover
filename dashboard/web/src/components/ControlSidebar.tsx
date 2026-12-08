@@ -35,6 +35,7 @@ export const ControlSidebar: React.FC = () => {
       gx,
       gy,
       retain_map: false,
+      auto_return: ui.autoReturnOnDone,
     });
   };
 
@@ -47,6 +48,7 @@ export const ControlSidebar: React.FC = () => {
       gx,
       gy,
       retain_map: true,
+      auto_return: false,
     });
   };
 
@@ -133,6 +135,27 @@ export const ControlSidebar: React.FC = () => {
             </div>
           )}
 
+          <div className="mb-2.5 flex items-center justify-between text-[11px] bg-slate-950/75 border border-cyan-500/25 rounded-lg px-2.5 py-1.5">
+            <label className="flex items-center gap-1.5 text-cyan-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ui.autoReturnOnDone}
+                onChange={(e) =>
+                  roverStore.send({ action: 'update_live_options', auto_return_on_done: e.target.checked })
+                }
+                className="accent-cyan-400 cursor-pointer"
+              />
+              <span>去程到站后自动保留地图返程</span>
+            </label>
+            {ui.legLabel === 'return' ? (
+              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-400/40">
+                返程中
+              </span>
+            ) : (
+              <span className="font-mono text-[10px] text-cyan-400">E→G</span>
+            )}
+          </div>
+
           <div className="grid grid-cols-2 gap-2">
             <button
               disabled={ui.mode === 'replay'}
@@ -140,7 +163,7 @@ export const ControlSidebar: React.FC = () => {
               className="flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-600 hover:from-cyan-400 hover:to-sky-500 disabled:opacity-40 text-slate-950 font-bold text-xs shadow-lg shadow-cyan-500/20 transition cursor-pointer"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              全新出发 S→E→G
+              {ui.autoReturnOnDone ? '全新往返 S→E→G→返' : '全新出发 S→E→G'}
             </button>
             <button
               disabled={ui.mode === 'replay'}
