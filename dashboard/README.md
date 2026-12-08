@@ -4,7 +4,8 @@
 
 ## 1. 一键启动
 
-双击 `dashboard\Start_Dashboard.cmd`，或在仓库根目录执行：
+- **独立桌面 App（推荐，无浏览器地址栏）**：双击仓库根目录 `EBU6470U_Rover_App.lnk` 或 `dashboard\EBU6470U_Rover_App.exe`（或 `dashboard\Start_Desktop_App.cmd`）。原生 Windows WebView2 桌面窗会自动托管后端服务并在关闭窗口时自动急停 `X` 与断开蓝牙。
+- **浏览器模式**：双击 `dashboard\Start_Dashboard.cmd`，或在仓库根目录执行：
 
 ```powershell
 python dashboard/server/app.py

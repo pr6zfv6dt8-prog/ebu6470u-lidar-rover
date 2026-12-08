@@ -4,5 +4,6 @@ sim_bridge/*.exe
 sim_bridge/sim_stream
 server/__pycache__/
 *.pyc
+desktop_app.log
 sessions/*.jsonl
 !sessions/showcase_diagonal_roundtrip_5x5.jsonl
