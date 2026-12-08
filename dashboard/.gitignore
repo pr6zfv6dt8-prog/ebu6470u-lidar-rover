@@ -7,3 +7,4 @@ server/__pycache__/
 desktop_app.log
 sessions/*.jsonl
 !sessions/showcase_diagonal_roundtrip_5x5.jsonl
+!sessions/20261208_175944_live_fresh.jsonl
