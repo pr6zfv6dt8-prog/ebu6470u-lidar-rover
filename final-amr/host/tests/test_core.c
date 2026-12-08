@@ -522,8 +522,8 @@ int main(void)
     mission.path.x[3] = 2.95f; mission.path.y[3] = 3.15f;
     mission.path_idx = 1;
     mission.replan_now = false;
-    mission.last_cmd = (AmrCmd){ 0.35f, 0.0f };
-    mission.replan_timer = 1.30f;
+    mission.last_cmd = (AmrCmd){ 0.55f, -0.50f }; /* mild corridor centering at 0.60 m/s */
+    mission.replan_timer = 0.70f;
     mission.map_timer = 0.10f;
     AmrClearance side_open_sweep;
     memset(&side_open_sweep, 0, sizeof(side_open_sweep));
@@ -533,7 +533,33 @@ int main(void)
     uint16_t repl_side_before = mission.replans;
     (void)amr_mission_step_with_clearance(&mission, NULL, 0, &side_open_sweep, AMR_CTRL_DT);
     check(mission.replans == repl_side_before + 1,
-          "side opening triggers prompt replan while cruising straight");
+          "side opening triggers prompt replan at 0.70s even with mild straight centering");
+
+    /* Approaching a frontier endpoint within 0.55m while cruising with mild
+     * centering extends the frontier early before overshooting into a pivot. */
+    amr_mission_init(&mission, &(AmrPose){0.35f, 1.65f, 1.57f}, &(AmrPose){1.75f, 2.45f, 0.0f});
+    mark_free_box(&mission.map, 0.05f, 0.65f, 0.75f, 2.35f);
+    mission.map_updates = 20;
+    mission.path.count = 5;
+    mission.path.x[0] = 0.35f; mission.path.y[0] = 1.25f;
+    mission.path.x[1] = 0.35f; mission.path.y[1] = 1.45f;
+    mission.path.x[2] = 0.35f; mission.path.y[2] = 1.65f;
+    mission.path.x[3] = 0.35f; mission.path.y[3] = 1.85f;
+    mission.path.x[4] = 0.35f; mission.path.y[4] = 2.10f; /* 0.45m ahead */
+    mission.path_idx = 2;
+    mission.replan_now = false;
+    mission.last_cmd = (AmrCmd){ 0.60f, -0.51f };
+    mission.replan_timer = 0.80f;
+    mission.map_timer = 0.10f;
+    AmrClearance straight_sweep;
+    memset(&straight_sweep, 0, sizeof(straight_sweep));
+    straight_sweep.front = 0.90f;
+    straight_sweep.left = 0.32f;
+    straight_sweep.right = 0.34f;
+    uint16_t repl_end_before = mission.replans;
+    (void)amr_mission_step_with_clearance(&mission, NULL, 0, &straight_sweep, AMR_CTRL_DT);
+    check(mission.replans == repl_end_before + 1,
+          "frontier approach extends early at <0.55m instead of overshooting endpoint");
 
     /* 90-degree goal-ward doorway beats straight-ahead dead-end frontier even
      * when previous-frontier hysteresis favours continuing straight. */

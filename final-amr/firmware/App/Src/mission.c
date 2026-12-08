@@ -347,7 +347,7 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
                            : 0.0f;
     bool reactive_replan = false;
     bool pivoting = (m->path.count > 0 && amr_absf(m->last_cmd.v) < 0.05f && front > AMR_FRONT_STOP_M);
-    bool turning = (m->path.count > 0 && amr_absf(m->last_cmd.w) > 0.35f && front > AMR_FRONT_STOP_M);
+    bool turning = (m->path.count > 0 && amr_absf(m->last_cmd.w) > 0.80f && front > AMR_FRONT_STOP_M);
     bool side_opening = (left > 0.55f || right > 0.55f);
     if (m->path.count > 0 && do_map) {
         if (!active_clear && m->replan_timer >= 1.20f) {
@@ -358,11 +358,13 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
                 /* Active frontier is already fully mapped (dead-end pocket just
                  * closed off ahead): bail out promptly instead of driving deeper. */
                 reactive_replan = true;
-            } else if (m->replan_timer >= 1.50f && m->path.count >= 5u && end_remain < 0.35f) {
+            } else if (m->replan_timer >= 0.65f && m->path.count >= 4u && end_remain < 0.55f) {
+                /* Extend the frontier smoothly before reaching its endpoint at
+                 * 0.60 m/s so the rover never overshoots into a backward pivot. */
                 reactive_replan = true;
             } else if (m->replan_timer >= 1.50f && goal_known_free(m, target_x, target_y)) {
                 reactive_replan = true;
-            } else if (!turning && side_opening && m->replan_timer >= 1.20f) {
+            } else if (!turning && side_opening && m->replan_timer >= 0.65f) {
                 /* Side intersection just opened while cruising straight: replan
                  * promptly so we turn into goal-ward doorways instead of
                  * overshooting into a straight-ahead dead-end pocket. */
@@ -387,7 +389,9 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     bool need_plan = ((m->path.count == 0) || m->replan_now || reactive_replan || periodic_replan) &&
                      (m->map_updates >= 4u);
 
-    if (m->path.count > 0 && m->path_idx + 1 >= m->path.count && end_remain < AMR_WAYPOINT_TOL_M) {
+    if (m->path.count > 0 && m->path_idx + 1 >= m->path.count &&
+        (end_remain < AMR_WAYPOINT_TOL_M ||
+         (!reaches_goal && end_remain < 0.35f && m->replan_timer >= 0.40f))) {
         need_plan = true;
     }
 
