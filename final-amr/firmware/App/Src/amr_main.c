@@ -850,7 +850,7 @@ static void report(void)
                    "scan=%lu "
                    "cmd=%.2f,%.2f imu=%lu/%lu gz=%.1f gpk=%.1f bad=%lu lid=%lu/%lu/%lu gaps=%lu flt=%lu rty=%lu "
                    "fs=0x%02x knob=%u/%u es=%d e1=%d hz=%lu oz=%lu iz=%lu sk=%lu mp=%lu rb=%lu "
-                   "wd=%.3f,%.3f rst=%s\r\n",
+                   "wd=%.3f,%.3f rst=%s et=%.1f rt=%.1f\r\n",
                    amr_state_name(mission.state), started ? 1 : 0,
                    pose.x, pose.y, pose.theta, mission.icp.valid ? 1 : 0,
                    amr_map_occupied_count(&mission.map), mission.path.count,
@@ -874,7 +874,7 @@ static void report(void)
                    (unsigned long)dbg_scan_ms, (unsigned long)dbg_map_ms,
                    (unsigned long)dbg_reb_ms,
                    dbg_dl_sum - dbg_dl_last, dbg_dr_sum - dbg_dr_last,
-                   amr_reset_cause());
+                   amr_reset_cause(), mission.exit_time, mission.return_time);
     dbg_dl_last = dbg_dl_sum;
     dbg_dr_last = dbg_dr_sum;
     dbg_loops_last = dbg_loops;

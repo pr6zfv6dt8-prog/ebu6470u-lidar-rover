@@ -468,6 +468,48 @@ int main(void)
     check(entered_return && finished_return && mission.state == AMR_STATE_DONE,
           "native round-trip transitions TO_EXIT->RETURN->DONE and manual retarget ends on DONE");
 
+    /* Monotonic clearance ratchet: off-centre recovery (20 cm -> 30 cm) passes,
+     * while corner-cutting (30 cm -> 20 cm) stays strictly blocked. */
+    amr_map_reset(&map);
+    mark_free_box(&map, 0.30f, 2.20f, 0.70f, 1.40f);
+    for (int x = 0; x < AMR_MAP_W; ++x) {
+        float wx, wy;
+        amr_map_cell_to_xy(x, 0, &wx, &wy);
+        if (wx >= 0.30f && wx <= 2.20f) {
+            int cx_w, cy_w;
+            if (amr_map_xy_to_cell(wx, 0.70f, &cx_w, &cy_w)) {
+                map.lo[cy_w * AMR_MAP_W + cx_w] = AMR_LO_MAX;
+            }
+            if (amr_map_xy_to_cell(wx, 1.40f, &cx_w, &cy_w)) {
+                map.lo[cy_w * AMR_MAP_W + cx_w] = AMR_LO_MAX;
+            }
+        }
+    }
+    amr_map_rebuild_distance(&map);
+    int recover_ok = amr_map_segment_free(&map, 0.80f, 0.90f, 1.30f, 1.05f);
+    int cut_blocked = !amr_map_segment_free(&map, 0.80f, 1.05f, 1.30f, 0.90f);
+    check(recover_ok && cut_blocked,
+          "monotonic clearance ratchet allows off-centre recovery while blocking corner cuts");
+
+    /* Turning defers non-emergency reactive_replan at 1.6 s while clear. */
+    amr_mission_init(&mission, &(AmrPose){1.05f, 1.05f, 0.0f}, &(AmrPose){2.45f, 2.45f, 0.0f});
+    mark_free_box(&mission.map, 0.60f, 2.20f, 0.60f, 1.50f);
+    mission.map_updates = 20;
+    mission.path.count = 4;
+    mission.path.x[0] = 1.05f; mission.path.y[0] = 1.05f;
+    mission.path.x[1] = 1.35f; mission.path.y[1] = 1.05f;
+    mission.path.x[2] = 1.65f; mission.path.y[2] = 1.05f;
+    mission.path.x[3] = 1.80f; mission.path.y[3] = 1.05f; /* fully explored endpoint, > 0.30m away */
+    mission.path_idx = 1;
+    mission.replan_now = false;
+    mission.last_cmd = (AmrCmd){ 0.25f, 1.0f };
+    mission.replan_timer = 1.60f;
+    mission.map_timer = 0.10f;
+    uint16_t repl_react_before = mission.replans;
+    (void)amr_mission_step(&mission, NULL, 0, AMR_CTRL_DT);
+    check(mission.replans == repl_react_before,
+          "turning defers non-emergency reactive replan on a clear path");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

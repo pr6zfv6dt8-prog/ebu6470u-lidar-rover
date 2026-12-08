@@ -268,32 +268,41 @@ void amr_map_rebuild_distance(AmrMap *map)
     }
 }
 
-static bool segment_cell_ok(const AmrMap *map, int cx, int cy, int min_cm)
-{
-    if (!amr_map_inside(cx, cy)) {
-        return false;
-    }
-    int i = idx_of(cx, cy);
-    return map->lo[i] < -5 && map->dist[i] > min_cm && map->dist[i] != OCC_CM;
-}
-
 bool amr_map_segment_free(const AmrMap *map, float x0, float y0, float x1, float y1)
 {
+    int cx;
+    int cy;
+    if (!amr_map_xy_to_cell(x0, y0, &cx, &cy)) {
+        return false;
+    }
+    int i0 = idx_of(cx, cy);
+    int d0 = map->dist[i0];
+    if (map->lo[i0] >= -5 || d0 == OCC_CM || d0 <= 14) {
+        return false;
+    }
+
+    /* Monotonic clearance ratchet: permits an off-centre rover to look ahead
+     * back to the corridor centreline, while locking to > 26 cm once clearance
+     * rises so corner-cutting stays strictly blocked. */
+    int req = (d0 >= 27) ? 27 : ((d0 > 17) ? (d0 - 2) : 15);
     float dx = x1 - x0;
     float dy = y1 - y0;
     float len = amr_hypotf(dx, dy);
     int steps = (int)(len / (AMR_MAP_RES * 0.5f)) + 1;
-    int min_cm = 26;
 
-    for (int i = 0; i <= steps; ++i) {
+    for (int i = 1; i <= steps; ++i) {
         float t = (float)i / (float)steps;
-        int cx;
-        int cy;
         if (!amr_map_xy_to_cell(x0 + dx * t, y0 + dy * t, &cx, &cy)) {
             return false;
         }
-        if (!segment_cell_ok(map, cx, cy, min_cm)) {
+        int idx = idx_of(cx, cy);
+        int d = map->dist[idx];
+        if (map->lo[idx] >= -5 || d == OCC_CM || d < req) {
             return false;
+        }
+        int next_req = (d >= 27) ? 27 : (d - 2);
+        if (next_req > req) {
+            req = next_req;
         }
     }
     return true;
@@ -453,7 +462,7 @@ static bool frontier_search(const AmrMap *map, float from_x, float from_y,
 
         float d = path_cost ? best_path : amr_hypotf(cx_w - from_x, cy_w - from_y);
         float dg = amr_hypotf(cx_w - goal_x, cy_w - goal_y);
-        int eff_count = 10 + (count > 4 ? 4 : count);
+        int eff_count = 3 + (count > 8 ? 8 : count);
         float score = (float)eff_count / (0.5f + d + 1.1f * dg);
         if (score > best_score) {
             best_score = score;

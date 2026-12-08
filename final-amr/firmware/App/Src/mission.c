@@ -139,12 +139,26 @@ static bool path_target(AmrMission *m, float *tx, float *ty)
 {
     if (m->path.count == 0) return false;
 
-    /* Progress index only moves forward: once a vertex has been passed it is
-     * never a target again, which is what stops the base from dithering
-     * between two neighbouring cells after every replan. */
-    while (m->path_idx + 1u < m->path.count &&
-           dist_pose(m->pose.x, m->pose.y, m->path.x[m->path_idx], m->path.y[m->path_idx]) < AMR_WAYPOINT_TOL_M) {
-        ++m->path_idx;
+    /* Progress index only moves forward: once a vertex has been reached or
+     * passed longitudinally within the same corridor width, never spin back
+     * sideways to chase it. */
+    while (m->path_idx + 1u < m->path.count) {
+        float wx = m->path.x[m->path_idx];
+        float wy = m->path.y[m->path_idx];
+        float d = dist_pose(m->pose.x, m->pose.y, wx, wy);
+        if (d < AMR_WAYPOINT_TOL_M) {
+            ++m->path_idx;
+            continue;
+        }
+        if (d < 0.24f) {
+            float sx = m->path.x[m->path_idx + 1u] - wx;
+            float sy = m->path.y[m->path_idx + 1u] - wy;
+            if ((m->pose.x - wx) * sx + (m->pose.y - wy) * sy > 0.003f) {
+                ++m->path_idx;
+                continue;
+            }
+        }
+        break;
     }
 
     /* Look ahead only when the shortcut leaves adequate wall clearance. */
@@ -311,7 +325,8 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     if (m->path.count > 0 && do_map) {
         if (!active_clear && m->replan_timer >= 1.20f) {
             reactive_replan = true;
-        } else if (!reaches_goal && !pivoting) {
+        } else if (!reaches_goal && !pivoting &&
+                   !(turning && active_clear && end_remain >= 0.30f)) {
             if (m->replan_timer >= 1.50f &&
                 (!endpoint_has_unknown(m) || (m->path.count >= 5u && end_remain < 0.35f))) {
                 reactive_replan = true;

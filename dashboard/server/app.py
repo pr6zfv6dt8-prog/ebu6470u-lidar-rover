@@ -191,6 +191,8 @@ def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
         "oz_ms": int(kv.get("oz", "0")),
         "wd_delta": [wd_l, wd_r],
         "rst": kv.get("rst", "?"),
+        "exit_time_s": float(kv.get("et", "0")),
+        "return_time_s": float(kv.get("rt", "0")),
     }
 
 
@@ -265,6 +267,7 @@ class RoverHub:
         self.last_auto_map_at: float = 0.0
         self.last_bt_reconnect_at: float = 0.0
         self.bt_reconnecting: bool = False
+        self.bt_auto_reconnect_port: Optional[str] = None
         self.telemetry_silence_s: float = 0.0
 
         # Sim engine state
@@ -605,6 +608,7 @@ class RoverHub:
                 return {"ok": False, "error": f"打开蓝牙 RFCOMM ({addr}) 失败: {exc}"}
 
             self.serial_port = f"BT:{addr}"
+            self.bt_auto_reconnect_port = self.serial_port
             self.serial_baud = baud
             self.serial_connected = True
             self.start_set_since_connect = False
@@ -654,7 +658,9 @@ class RoverHub:
         await self.broadcast(self.status_snapshot())
         return {"ok": True, "port": port, "baud": baud}
 
-    async def disconnect_serial(self) -> None:
+    async def disconnect_serial(self, manual: bool = False) -> None:
+        if manual:
+            self.bt_auto_reconnect_port = None
         self.serial_stop_evt.set()
         self.pending_return_xy = None
         self.run_started_at = None
@@ -863,6 +869,8 @@ class RoverHub:
                 "fs_hex": amr["fs_hex"],
                 "estop": amr["estop"],
                 "rst": amr["rst"],
+                "exit_time_s": amr["exit_time_s"],
+                "return_time_s": amr["return_time_s"],
                 "ray_mode": "sectors3",
             }
             self.latest_frame = frame
@@ -986,12 +994,21 @@ class RoverHub:
             self.bt_reconnecting = False
 
     async def live_monitor_loop(self) -> None:
-        """Passive telemetry silence indicator + BT-RFCOMM auto-reconnect on prolonged silence."""
+        """Passive telemetry silence indicator + persistent BT-RFCOMM auto-reconnect."""
         while True:
             await asyncio.sleep(1.0)
-            if self.mode != "live" or not self.serial_connected:
+            if self.mode != "live":
                 continue
             now = time.time()
+            if not self.serial_connected:
+                if (
+                    self.bt_auto_reconnect_port
+                    and not self.bt_reconnecting
+                    and (now - self.last_bt_reconnect_at) >= 5.0
+                ):
+                    self.serial_port = self.bt_auto_reconnect_port
+                    asyncio.create_task(self._reconnect_bt_preserve_state())
+                continue
             if self.last_live_telemetry_at is not None:
                 silence = max(0.0, now - self.last_live_telemetry_at)
                 if silence >= 3.0:
@@ -1001,7 +1018,7 @@ class RoverHub:
                     silence >= 8.0
                     and self.serial_port.startswith("BT:")
                     and not self.bt_reconnecting
-                    and (now - self.last_bt_reconnect_at) >= 15.0
+                    and (now - self.last_bt_reconnect_at) >= 12.0
                 ):
                     asyncio.create_task(self._reconnect_bt_preserve_state())
             if (
@@ -1529,7 +1546,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 await ws.send_text(json.dumps({"type": "serial_result", **res}, ensure_ascii=False))
 
             elif action == "disconnect_serial":
-                await hub.disconnect_serial()
+                await hub.disconnect_serial(manual=True)
 
             elif action == "dispatch_mission":
                 await hub.dispatch_mission(
