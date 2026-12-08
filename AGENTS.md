@@ -5,3 +5,5 @@
 原项目来源为 `https://github.com/deepspace1111/ebu6470u-lidar-rover`。保留原作者说明、依赖与许可证。迁移前已有 Git 历史保存在 `docs/migration-history.bundle`，可通过 `git clone docs/migration-history.bundle` 恢复查看。
 
 烧录通过 USB，实车测试通过蓝牙。动车前确认用户已经准备好现场，并告知速度、距离或目标及方向。任何上电或复位后，逐条发送起点 `S` 和目标 `E`，再启动 `G`。
+
+从 2026-12-08 起，每次固件或协议更新都必须与前端控制台（`dashboard/` 及远端 `main` / `feat/dashboard` 分支）同步：改动前先 `git fetch origin` 对齐前端最新提交，确保遥测字段、命令协议、`L <72 hex>` 36 束实时激光帧、实时建图可视化和 C-Sim 桥接与固件一致，并运行 `dashboard/server/test_e2e.py` 验证通过后一并提交推送。
