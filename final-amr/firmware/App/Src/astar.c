@@ -28,6 +28,7 @@ int amr_plan_diag = 0;
 
 static uint16_t g_score[NAV_N];
 static uint16_t geo_g[NAV_N];
+static uint16_t goal_flood[NAV_N];
 static uint16_t parent[NAV_N];
 static uint16_t heap[HEAP_MAX];
 static uint8_t first_dir[NAV_N];
@@ -307,7 +308,52 @@ typedef struct {
     bool has_prev;
     float prev_x;
     float prev_y;
+    float gx;
+    float gy;
+    bool has_flood;
 } FrontierCtx;
+
+/* Micromouse-style reverse BFS from the goal on the 25x25 navigation grid.
+ * Traverses unknown and free space while staying > RELAXED_CLEAR_CM from any
+ * mapped wall so one-sided LiDAR wall hits cannot be leaked through. */
+static void compute_goal_flood(const AmrMap *map, int target)
+{
+    static const int dx4[4] = { 1, -1, 0, 0 };
+    static const int dy4[4] = { 0, 0, 1, -1 };
+    int head = 0;
+    int tail = 0;
+
+    for (int i = 0; i < NAV_N; ++i) {
+        goal_flood[i] = INF_G;
+    }
+    goal_flood[target] = 0u;
+    heap[tail++] = (uint16_t)target;
+
+    while (head < tail) {
+        int cur = heap[head++];
+        int cx = cur % NAV_W;
+        int cy = cur / NAV_W;
+        uint16_t nd = (uint16_t)(goal_flood[cur] + 1u);
+
+        for (int k = 0; k < 4; ++k) {
+            int ax = cx + dx4[k];
+            int ay = cy + dy4[k];
+            int ai;
+            int fx, fy;
+            float wx, wy;
+            if (ax < 0 || ax >= NAV_W || ay < 0 || ay >= NAV_H) continue;
+            ai = ay * NAV_W + ax;
+            if (goal_flood[ai] != INF_G) continue;
+            nav_center(ax, ay, &wx, &wy);
+            map_cell_of(wx, wy, &fx, &fy);
+            if (!amr_map_inside(fx, fy)) continue;
+            if (map->lo[fy * AMR_MAP_W + fx] > AMR_LO_OCCUPIED) continue;
+            if (cur != target && map->dist[fy * AMR_MAP_W + fx] <= RELAXED_CLEAR_CM) continue;
+            goal_flood[ai] = nd;
+            heap[tail++] = (uint16_t)ai;
+        }
+    }
+}
 
 static float frontier_path_m(float x, float y, const void *context)
 {
@@ -324,6 +370,18 @@ static float frontier_path_m(float x, float y, const void *context)
     /* Pure geometric path distance avoids inflating open straight corridors
      * whose wall-distance map happens to quantise 5 cm closer to a wall. */
     d = (float)geo_g[node] * (NAV_RES / 10.0f);
+    if (ctx->has_flood) {
+        if (goal_flood[node] == INF_G) {
+            /* Frontier lies inside a pocket sealed off from the goal by mapped walls. */
+            d += 8.0f;
+        } else {
+            float flood_m = (float)goal_flood[node] * NAV_RES;
+            float euclid_m = amr_hypotf(x - ctx->gx, y - ctx->gy);
+            if (flood_m > euclid_m) {
+                d += 1.1f * (flood_m - euclid_m);
+            }
+        }
+    }
     if (ctx->has_heading && first_dir[node] < 8u) {
         float turn = amr_absf(amr_wrap_pi(dir_ang[first_dir[node]] - ctx->heading));
         /* Strongly penalise 180-degree U-turns while keeping 90-degree doorways
@@ -403,12 +461,14 @@ static bool plan_route(const AmrMap *map, float sx, float sy, bool has_heading, 
 
     float fx;
     float fy;
-    FrontierCtx fctx = { start, has_heading, heading, has_prev, prev_x, prev_y };
-    if (explore && amr_map_frontier_scored(map, sx, sy, gx, gy, frontier_path_m,
-                                           &fctx, &fx, &fy)) {
-        int frontier = nav_index(fx, fy);
-        nav_center(frontier % NAV_W, frontier / NAV_W, &fx, &fy);
-        return write_path(start, frontier, fx, fy, path);
+    if (explore) {
+        compute_goal_flood(map, target);
+        FrontierCtx fctx = { start, has_heading, heading, has_prev, prev_x, prev_y, gx, gy, true };
+        if (amr_map_frontier_scored(map, sx, sy, gx, gy, frontier_path_m, &fctx, &fx, &fy)) {
+            int frontier = nav_index(fx, fy);
+            nav_center(frontier % NAV_W, frontier / NAV_W, &fx, &fy);
+            return write_path(start, frontier, fx, fy, path);
+        }
     }
     amr_plan_diag = goal_available ? 3 : 2;
     return false;

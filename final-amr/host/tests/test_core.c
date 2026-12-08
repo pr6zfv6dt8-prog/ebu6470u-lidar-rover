@@ -386,6 +386,35 @@ int main(void)
     check(mission.replans == repl_before_relaxed && relaxed_cmd.v > 0.0f,
           "relaxed-clearance path does not trigger reactive replan deadlock");
 
+    /* Reverse Flood-Fill frontier scoring: rover at (1.05, 1.05) with goal at (1.05, 2.45).
+     * A long mapped horizontal wall at y=1.75 seals off the north frontier at (1.05, 1.55),
+     * leaving an opening around the east end (x > 2.40). Flood-Fill must route east instead
+     * of diving straight north into the walled-off false-close frontier. */
+    amr_map_reset(&map);
+    for (int y = 0; y < AMR_MAP_H; ++y) {
+        for (int x = 0; x < AMR_MAP_W; ++x) {
+            float wx, wy;
+            amr_map_cell_to_xy(x, y, &wx, &wy);
+            /* Horizontal wall across x=0.65..2.20 at y=1.75, vertical west wall x=0.65..0.75,
+             * south wall y=0.65..0.75, and divider wall x=1.36..2.20 at y=1.31..1.40 so the
+             * ONLY two disconnected frontiers are north (x=1.05, y=1.50 behind the y=1.75 wall)
+             * and east (x=2.10, y=1.05 going around the wall). */
+            if ((wx >= 0.65f && wx <= 2.20f && wy >= 1.70f && wy <= 1.80f) ||
+                (wx >= 0.65f && wx <= 0.75f && wy >= 0.65f && wy <= 2.80f) ||
+                (wx >= 0.65f && wx <= 2.20f && wy >= 0.65f && wy <= 0.75f) ||
+                (wx >= 1.36f && wx <= 2.20f && wy >= 1.31f && wy <= 1.40f) ||
+                (wx >= 1.36f && wx <= 1.46f && wy >= 1.31f && wy <= 1.75f)) {
+                map.lo[y * AMR_MAP_W + x] = AMR_LO_MAX;
+            }
+        }
+    }
+    mark_free_box(&map, 0.76f, 1.35f, 0.76f, 1.50f);
+    mark_free_box(&map, 0.76f, 2.08f, 0.76f, 1.30f);
+    amr_map_rebuild_distance(&map);
+    ok = amr_plan_maze_path(&map, 1.05f, 1.05f, 1.05f, 2.45f, &path);
+    check(ok && path.count > 1 && path.x[path.count - 1] > 1.60f,
+          "reverse flood-fill avoids walled-off false-close frontier and routes around wall");
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }
