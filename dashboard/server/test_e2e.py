@@ -47,7 +47,7 @@ def main() -> None:
             async with websockets.connect("ws://127.0.0.1:18765/ws") as ws:
                 seen = set()
                 for _ in range(4):
-                    msg = json.loads(await asyncio.wait_for(ws.recv(), 3.0))
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), 8.0))
                     seen.add(msg["type"])
                 assert {"status", "maze", "map", "frame"}.issubset(seen), seen
 
@@ -121,16 +121,67 @@ def main() -> None:
                 got_l36 = False
                 got_done = False
                 got_auto_map = False
+                got_host_map_src = False
+                got_stm32_map_src = False
+                got_wheel_speeds = False
                 t_live = time.time()
-                while time.time() - t_live < 9.0 and not (got_l36 and got_done and got_auto_map):
+                while time.time() - t_live < 9.0 and not (
+                    got_l36 and got_done and got_auto_map and got_stm32_map_src and got_wheel_speeds
+                ):
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 3.0))
                     if msg["type"] == "lidar36" and len(msg.get("rays", [])) == 36:
                         got_l36 = True
-                    elif msg["type"] == "frame" and msg.get("state") == "DONE":
-                        got_done = True
-                    elif msg["type"] == "map" and got_done and int(msg.get("occ", 0)) > 80:
-                        got_auto_map = True
+                    elif msg["type"] == "frame":
+                        if "wheel_target" in msg and "wheel_meas" in msg and "knob_raw" in msg and "path_len" in msg:
+                            got_wheel_speeds = True
+                        if msg.get("state") == "DONE":
+                            got_done = True
+                    elif msg["type"] == "map":
+                        if msg.get("map_source") == "host_l36" and "host_rle" in msg:
+                            got_host_map_src = True
+                        if got_done and int(msg.get("occ", 0)) > 80:
+                            got_auto_map = True
+                            if msg.get("map_source") == "stm32_mb48" and int(msg.get("stm32_occ", 0)) > 80:
+                                got_stm32_map_src = True
                 assert got_l36 and got_done and got_auto_map, (got_l36, got_done, got_auto_map)
+                assert got_host_map_src and got_stm32_map_src and got_wheel_speeds, (
+                    got_host_map_src,
+                    got_stm32_map_src,
+                    got_wheel_speeds,
+                )
+
+                # Verify potentiometer knob reading (`K` toggle + `KNOB 2048` live sync)
+                await ws.send(json.dumps({"action": "raw_cmd", "cmd": "K"}))
+                await ws.send(json.dumps({"action": "raw_cmd", "cmd": "KNOB 2048"}))
+                got_knob_evt = False
+                got_knob_frame = False
+                t_knob = time.time()
+                while time.time() - t_knob < 3.5 and not (got_knob_evt and got_knob_frame):
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), 2.0))
+                    if msg.get("type") == "knob_state" and msg.get("enabled") is True:
+                        got_knob_evt = True
+                    elif msg.get("type") == "frame" and msg.get("knob_raw") == 2048 and 495 <= int(msg.get("knob_permille", 0)) <= 505:
+                        got_knob_frame = True
+                assert got_knob_evt and got_knob_frame, (got_knob_evt, got_knob_frame)
+
+                # Verify fault-stop sequence (`FAULT 0x04` -> fault_event + fs=0x04 + run=0 + wheel_meas=0)
+                await ws.send(json.dumps({"action": "raw_cmd", "cmd": "FAULT 0x04"}))
+                got_fault_evt = False
+                got_fault_frame = False
+                t_flt = time.time()
+                while time.time() - t_flt < 3.5 and not (got_fault_evt and got_fault_frame):
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), 2.0))
+                    if msg.get("type") == "fault_event" and msg.get("fs") == 4:
+                        got_fault_evt = True
+                    elif (
+                        msg.get("type") == "frame"
+                        and msg.get("fs") == 4
+                        and msg.get("run") == 0
+                        and msg.get("wheel_meas") == [0.0, 0.0]
+                    ):
+                        got_fault_frame = True
+                assert got_fault_evt and got_fault_frame, (got_fault_evt, got_fault_frame)
+                await ws.send(json.dumps({"action": "raw_cmd", "cmd": "X"}))
 
                 # Verify passive telemetry silence warning NEVER auto-sends X / guard_alert
                 await ws.send(json.dumps({"action": "raw_cmd", "cmd": "SILENCE 4.5"}))

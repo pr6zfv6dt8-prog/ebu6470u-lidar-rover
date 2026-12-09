@@ -5,6 +5,7 @@ import {
   Camera,
   Columns2,
   Cpu,
+  Gauge,
   History,
   Layers,
   Maximize2,
@@ -23,6 +24,7 @@ import { RadarPpiScope } from './components/RadarPpiScope';
 import { StageHudOverlay } from './components/StageHudOverlay';
 import { ControlSidebar } from './components/ControlSidebar';
 import { EngineeringDrawer } from './components/EngineeringDrawer';
+import { ProductShowcasePanel } from './components/ProductShowcasePanel';
 
 export const App: React.FC = () => {
   const ui = useRoverUi();
@@ -212,6 +214,23 @@ export const App: React.FC = () => {
             ))}
           </div>
 
+          {/* Expandable 4-Item Video & Acceptance Showcase Toggle */}
+          <button
+            onClick={() => roverStore.updateUi({ showcaseOpen: !ui.showcaseOpen })}
+            title="展开/收起拍摄与验收专项展示页（车载建图/规划、双轮目标与实测轮速、故障停车4轨时序、电位器限速）"
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer transition ${
+              ui.showcaseOpen
+                ? 'bg-cyan-500/25 border-cyan-400/60 text-cyan-200 font-bold shadow-md shadow-cyan-500/15'
+                : 'bg-slate-900 hover:bg-slate-800 border-cyan-500/35 text-cyan-300 font-semibold'
+            }`}
+          >
+            <Gauge className="w-3.5 h-3.5" />
+            <span>{ui.showcaseOpen ? '收起展示页' : '验收展示页'}</span>
+            {(frame?.fs ?? 0) !== 0 && (
+              <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
+            )}
+          </button>
+
           {/* 1-Click High-Res PNG Export */}
           <div className="relative">
             <button
@@ -357,6 +376,9 @@ export const App: React.FC = () => {
 
         {!ui.zenMode && <ControlSidebar />}
       </div>
+
+      {/* Expandable 4-Item Video & Acceptance Evidence Showcase Panel */}
+      {!ui.zenMode && <ProductShowcasePanel />}
 
       {/* Collapsible Engineering & Acceptance Drawer */}
       {!ui.zenMode && <EngineeringDrawer />}

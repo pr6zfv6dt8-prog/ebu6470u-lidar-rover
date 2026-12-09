@@ -95,9 +95,16 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
       const state = uiRef.current;
       const frame = state.latestFrame;
 
-      // 1. Occupancy Grid Map (96 x 96 @ 5 cm)
+      // 1. Occupancy Grid Map (96 x 96 @ 5 cm) — switchable by arenaMapLayer
       const cellPx = Math.max(1.2, MAP_RES * scale);
-      const grid = roverStore.mapGrid;
+      const grid =
+        state.arenaMapLayer === 'stm32'
+          ? roverStore.stm32MapGrid
+          : state.arenaMapLayer === 'host'
+            ? roverStore.hostMapGrid
+            : roverStore.mapGrid;
+      const wallFill =
+        state.arenaMapLayer === 'stm32' ? 'rgba(52, 211, 153, 0.90)' : 'rgba(251, 113, 133, 0.88)';
       for (let gy = 0; gy < MAP_H; gy++) {
         const wy = MAP_OY + (gy + 1) * MAP_RES;
         if (wy < VIEW_MIN || wy - MAP_RES > VIEW_MAX) continue;
@@ -108,7 +115,7 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
           if (wx < VIEW_MIN || wx + MAP_RES > VIEW_MAX) continue;
           const [px, py] = toPx(wx, wy);
           if (v === 3) {
-            ctx.fillStyle = 'rgba(251, 113, 133, 0.88)';
+            ctx.fillStyle = wallFill;
             ctx.fillRect(px, py, cellPx + 0.4, cellPx + 0.4);
           } else if (v === 2) {
             ctx.fillStyle = 'rgba(14, 116, 144, 0.20)';
@@ -625,7 +632,34 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
         </div>
       )}
 
-      {/* Bottom-right or bottom-left layer toggles */}
+      {/* Bottom-left Map Source Attribution & STM32 Onboard map/path Pill */}
+      <div className="absolute bottom-3 left-3 flex items-center gap-2 bg-slate-950/88 backdrop-blur-md border border-slate-800 rounded-xl px-2.5 py-1.5 text-[11px] font-mono shadow-xl">
+        <span
+          className={`px-1.5 py-0.5 rounded border font-semibold ${
+            ui.arenaMapLayer === 'stm32' || ui.activeMapSource === 'stm32_mb48' || ui.activeMapSource === 'stm32_map96' || ui.mode === 'sim'
+              ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+              : 'bg-rose-500/15 border-rose-400/35 text-rose-200'
+          }`}
+        >
+          {ui.mode === 'sim'
+            ? '地图源: C-Sim 板载OGM'
+            : ui.arenaMapLayer === 'stm32'
+              ? `地图源: STM32回读 (${ui.stm32MapKind || '待发B/D'})`
+              : ui.arenaMapLayer === 'host'
+                ? '地图源: 上位机实时绘制 (L帧)'
+                : ui.activeMapSource.startsWith('stm32')
+                  ? `地图源: STM32板载回读 (${ui.stm32MapKind || 'B/D'})`
+                  : '地图源: 上位机实时绘制 (36束L帧)'}
+        </span>
+        <span className="text-slate-300">
+          STM32 <strong className="text-emerald-300">map={frame?.map_occ ?? 0}</strong> ·{' '}
+          <strong className="text-cyan-300">
+            path={typeof frame?.path_len === 'number' ? frame.path_len : frame?.path?.length ?? 0}
+          </strong>
+        </span>
+      </div>
+
+      {/* Bottom-right layer toggles */}
       <div className="absolute bottom-3 right-3 flex items-center gap-1.5 bg-slate-950/85 backdrop-blur-md border border-slate-800 rounded-xl p-1.5 text-xs shadow-xl">
         <button
           onClick={() => roverStore.updateUi({ showLaserRays: !ui.showLaserRays })}

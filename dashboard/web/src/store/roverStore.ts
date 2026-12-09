@@ -3,6 +3,18 @@ import { useSyncExternalStore } from 'react';
 export type DataSourceMode = 'sim' | 'live' | 'replay';
 export type ViewDimensionMode = '2d' | '3d' | 'split';
 export type Camera3DPreset = 'orbit' | 'chase' | 'fpv';
+export type ArenaMapLayerMode = 'auto' | 'host' | 'stm32';
+
+export function decodeFaultBits(fs: number, estop = 0): string {
+  if (fs === 0 && estop === 0) return '0x00 正常 (OK)';
+  const parts: string[] = [];
+  if ((fs & 0x01) || estop) parts.push('ESTOP急停(b0)');
+  if (fs & 0x02) parts.push('IMU故障(b1)');
+  if (fs & 0x04) parts.push('LIDAR断流/停更(b2)');
+  if (fs & 0x08) parts.push('MISSION无路(b3)');
+  if (fs & 0x10) parts.push('KNOB_ADC异常(b4)');
+  return `0x${fs.toString(16).padStart(2, '0')} [${parts.join('+') || 'FAULT'}]`;
+}
 
 export interface GuardConfig {
   enabled: boolean;
@@ -34,6 +46,19 @@ export interface RoverFrame {
   wd: [number, number];
   hz: number;
   map_occ: number;
+  path_len?: number;
+  gd?: number;
+  scan_pts?: number;
+  lid_scans?: number;
+  imu_samples?: number;
+  imu_errors?: number;
+  estop?: number;
+  wd_delta?: [number, number];
+  wheel_target?: [number, number];
+  wheel_meas?: [number, number];
+  knob_raw?: number;
+  knob_permille?: number;
+  knob_enabled?: boolean;
   replans?: number;
   collisions?: number;
   path?: [number, number][];
@@ -60,6 +85,27 @@ export interface TelemetrySample {
   hz: number;
   wdL: number;
   wdR: number;
+  vTargetL: number;
+  vTargetR: number;
+  vMeasL: number;
+  vMeasR: number;
+  lidScans: number;
+  lidDelta: number;
+  lidStalled: boolean;
+  fs: number;
+  fsHex: string;
+  run: number;
+  knobRaw: number;
+  knobPermille: number;
+  mapOcc: number;
+  pathLen: number;
+}
+
+export interface FaultStopMilestones {
+  lidarStallAt: { t: number; scans: number } | null;
+  faultCodeAt: { t: number; fs: number; fsHex: string; label: string } | null;
+  runZeroAt: { t: number } | null;
+  wheelsZeroAt: { t: number; peakBeforeMps: number } | null;
 }
 
 export interface HandshakeStatus {
@@ -165,6 +211,8 @@ export function computeArenaExploredPct(grid: Uint8Array): number {
 class RoverWorldStore {
   // High-frequency buffers (mutated in-place for 60 FPS zero-GC rendering)
   mapGrid = new Uint8Array(MAP_W * MAP_H);
+  hostMapGrid = new Uint8Array(MAP_W * MAP_H);
+  stm32MapGrid = new Uint8Array(MAP_W * MAP_H);
   mapVersion = 0;
   mazeSegments: [number, number, number, number][] = [];
   mazeVersion = 0;
@@ -183,6 +231,15 @@ class RoverWorldStore {
   private lastPoseForDist: [number, number] | null = null;
   private wasRunning = false;
   private legStartTimeS: number | null = null;
+  private prevSampleT: number | null = null;
+  private prevSampleImu: number | null = null;
+  private prevSampleWd: [number, number] | null = null;
+  private prevLidScans: number | null = null;
+  private lidStallStreak = 0;
+  private peakWheelSpeedMps = 0;
+  private prevRunFlag = 0;
+  private prevFsVal = 0;
+  private seenLidar36InSession = false;
 
   // 1 Hz Live-mode dead-reckoning smoothing state (zero effect on physical rover)
   private smoothPose: [number, number, number] = [0.35, 0.35, 0];
@@ -251,6 +308,25 @@ class RoverWorldStore {
     latestFrame: null as RoverFrame | null,
     drawerOpen: false,
     drawerTab: 'sim' as 'sim' | 'acceptance' | 'terminal',
+    showcaseOpen: false,
+    showcaseFull: false,
+    arenaMapLayer: 'auto' as ArenaMapLayerMode,
+    activeMapSource: 'host_l36' as 'host_l36' | 'stm32_mb48' | 'stm32_map96' | 'sim_onboard',
+    hostMapOcc: 0,
+    stm32MapOcc: 0,
+    stm32MapKind: null as string | null,
+    stm32MapTs: null as string | null,
+    knobState: {
+      enabled: false,
+      raw: 0,
+      permille: 1000,
+    },
+    faultMilestones: {
+      lidarStallAt: null,
+      faultCodeAt: null,
+      runZeroAt: null,
+      wheelsZeroAt: null,
+    } as FaultStopMilestones,
   };
 
   private listeners = new Set<() => void>();
@@ -322,10 +398,25 @@ class RoverWorldStore {
     this.laserHits = [];
     this.telemetry = [];
     this.smoothInit = false;
+    this.prevSampleT = null;
+    this.prevSampleImu = null;
+    this.prevSampleWd = null;
+    this.prevLidScans = null;
+    this.lidStallStreak = 0;
+    this.peakWheelSpeedMps = 0;
+    this.prevRunFlag = 0;
+    this.prevFsVal = 0;
+    this.seenLidar36InSession = false;
     if (resetDistance) {
       this.travelAccumM = 0;
       this.lastPoseForDist = null;
       this.legStartTimeS = null;
+      this.ui.faultMilestones = {
+        lidarStallAt: null,
+        faultCodeAt: null,
+        runZeroAt: null,
+        wheelsZeroAt: null,
+      };
       this.ui.metrics = {
         ...this.ui.metrics,
         elapsedS: 0,
@@ -507,21 +598,86 @@ class RoverWorldStore {
       case 'map': {
         if (typeof msg.rle === 'string') {
           decodeMapRle(msg.rle, this.mapGrid);
+          const src = (msg.map_source as typeof this.ui.activeMapSource) || (this.ui.mode === 'sim' ? 'sim_onboard' : 'host_l36');
+          this.ui.activeMapSource = src;
+
+          if (typeof msg.host_rle === 'string') {
+            decodeMapRle(msg.host_rle, this.hostMapGrid);
+            this.ui.hostMapOcc = Number(msg.host_occ ?? 0);
+          } else if (this.ui.mode !== 'sim' && this.seenLidar36InSession && this.ui.latestFrame?.state !== 'DONE') {
+            // Backward-compatible classification for older archived live .jsonl sessions
+            decodeMapRle(msg.rle, this.hostMapGrid);
+            this.ui.hostMapOcc = Number(msg.occ ?? 0);
+          }
+
+          if (typeof msg.stm32_rle === 'string') {
+            decodeMapRle(msg.stm32_rle, this.stm32MapGrid);
+            this.ui.stm32MapOcc = Number(msg.stm32_occ ?? 0);
+            if (msg.stm32_kind) this.ui.stm32MapKind = String(msg.stm32_kind);
+            if (msg.stm32_ts) this.ui.stm32MapTs = String(msg.stm32_ts);
+          } else if (this.ui.mode === 'sim' || (this.ui.latestFrame?.state === 'DONE' && Number(msg.occ ?? 0) > 80)) {
+            // C-Sim onboard OGM or post-DONE B/D readback in older archived .jsonl sessions
+            decodeMapRle(msg.rle, this.stm32MapGrid);
+            this.ui.stm32MapOcc = Number(msg.occ ?? 0);
+            this.ui.stm32MapKind = this.ui.mode === 'sim' ? 'SIM_OGM96' : 'MB48';
+          }
+
           this.mapVersion++;
           this.ui.metrics = {
             ...this.ui.metrics,
             exploredPct: computeArenaExploredPct(this.mapGrid),
           };
+          this.emitUi(false);
         }
         break;
       }
       case 'lidar36': {
         if (Array.isArray(msg.rays)) {
+          this.seenLidar36InSession = true;
           this.liveRays = msg.rays;
           this.liveRayMode = 'live36';
           const pose = this.ui.latestFrame?.pose;
           if (pose) this.pushLaserHits(pose, msg.rays);
         }
+        break;
+      }
+      case 'knob_state': {
+        const raw = Number(msg.raw ?? this.ui.knobState.raw);
+        const permille = Number(msg.permille ?? this.ui.knobState.permille);
+        const enabled = Boolean(msg.enabled ?? this.ui.knobState.enabled);
+        this.ui.knobState = { enabled, raw, permille };
+        if (this.ui.latestFrame) {
+          this.ui.latestFrame = {
+            ...this.ui.latestFrame,
+            knob_raw: raw,
+            knob_permille: permille,
+            knob_enabled: enabled,
+          };
+        }
+        if (this.telemetry.length > 0) {
+          const last = this.telemetry[this.telemetry.length - 1];
+          last.knobRaw = raw;
+          last.knobPermille = permille;
+        }
+        this.emitUi(true);
+        break;
+      }
+      case 'fault_event': {
+        const fs = Number(msg.fs ?? 0);
+        const fsHex = String(msg.fs_hex || `0x${fs.toString(16).padStart(2, '0')}`);
+        const curT = this.ui.latestFrame?.t ?? 0;
+        if (fs !== 0) {
+          this.ui.faultMilestones = {
+            ...this.ui.faultMilestones,
+            faultCodeAt: {
+              t: curT,
+              fs,
+              fsHex,
+              label: decodeFaultBits(fs),
+            },
+          };
+        }
+        this.emitUi(true);
         break;
       }
       case 'view12': {
@@ -543,6 +699,12 @@ class RoverWorldStore {
           if (isFresh) {
             this.clearTrailAndHits(true);
             this.mapGrid.fill(0);
+            this.hostMapGrid.fill(0);
+            this.stm32MapGrid.fill(0);
+            this.ui.hostMapOcc = 0;
+            this.ui.stm32MapOcc = 0;
+            this.ui.stm32MapKind = null;
+            this.ui.stm32MapTs = null;
             this.mapVersion++;
           } else if (this.ui.legLabel !== 'return') {
             this.clearTrailAndHits(true);
@@ -558,6 +720,14 @@ class RoverWorldStore {
       case 'replay_info': {
         if (msg.index === 0) {
           this.clearTrailAndHits(true);
+          this.mapGrid.fill(0);
+          this.hostMapGrid.fill(0);
+          this.stm32MapGrid.fill(0);
+          this.ui.hostMapOcc = 0;
+          this.ui.stm32MapOcc = 0;
+          this.ui.stm32MapKind = null;
+          this.ui.stm32MapTs = null;
+          this.mapVersion++;
           this.ui.completionSummary = null;
         }
         this.updateUi({
@@ -611,6 +781,125 @@ class RoverWorldStore {
           this.liveRayMode = 'full72';
           this.pushLaserHits(p || frame.pose, frame.rays);
         }
+
+        // Sync potentiometer knob state from telemetry frame
+        const knobRaw = Number(frame.knob_raw ?? this.ui.knobState.raw ?? 0);
+        const knobPermille = Number(frame.knob_permille ?? this.ui.knobState.permille ?? 1000);
+        const knobEnabled =
+          typeof frame.knob_enabled === 'boolean' ? frame.knob_enabled : this.ui.knobState.enabled;
+        this.ui.knobState = { enabled: knobEnabled, raw: knobRaw, permille: knobPermille };
+
+        // Authoritative Left / Right Target & Measured Wheel Speeds (m/s)
+        // Wheelbase B = 0.160 m => v_L = v - 0.08*w, v_R = v + 0.08*w
+        let vTargetL = 0;
+        let vTargetR = 0;
+        if (Array.isArray(frame.wheel_target) && frame.wheel_target.length === 2) {
+          vTargetL = frame.wheel_target[0];
+          vTargetR = frame.wheel_target[1];
+        } else if (frame.run === 1 && (frame.fs ?? 0) === 0 && (frame.estop ?? 0) === 0) {
+          const cap = 0.74 * (knobEnabled ? knobPermille / 1000 : 1);
+          vTargetL = Math.max(-cap, Math.min(cap, frame.cmd[0] - 0.08 * frame.cmd[1]));
+          vTargetR = Math.max(-cap, Math.min(cap, frame.cmd[0] + 0.08 * frame.cmd[1]));
+        }
+
+        let vMeasL = 0;
+        let vMeasR = 0;
+        if (Array.isArray(frame.wheel_meas) && frame.wheel_meas.length === 2) {
+          vMeasL = frame.wheel_meas[0];
+          vMeasR = frame.wheel_meas[1];
+        } else if (Array.isArray(frame.wd_delta) && frame.wd_delta.length === 2) {
+          let dtHw = 1.0;
+          if (
+            typeof frame.imu_samples === 'number' &&
+            this.prevSampleImu !== null &&
+            frame.imu_samples - this.prevSampleImu >= 30 &&
+            frame.imu_samples - this.prevSampleImu <= 300
+          ) {
+            dtHw = (frame.imu_samples - this.prevSampleImu) * 0.01;
+          } else if (this.prevSampleT !== null && frame.t > this.prevSampleT + 0.25) {
+            dtHw = Math.min(2.5, frame.t - this.prevSampleT);
+          }
+          vMeasL = frame.wd_delta[0] / dtHw;
+          vMeasR = frame.wd_delta[1] / dtHw;
+        } else if (
+          this.prevSampleWd !== null &&
+          this.prevSampleT !== null &&
+          frame.t > this.prevSampleT + 1e-4
+        ) {
+          const dtS = frame.t - this.prevSampleT;
+          vMeasL = (frame.wd[0] - this.prevSampleWd[0]) / dtS;
+          vMeasR = (frame.wd[1] - this.prevSampleWd[1]) / dtS;
+        } else if (Array.isArray(frame.vel) && frame.vel.length === 2) {
+          vMeasL = frame.vel[0] - 0.08 * frame.vel[1];
+          vMeasR = frame.vel[0] + 0.08 * frame.vel[1];
+        }
+
+        if (typeof frame.imu_samples === 'number') this.prevSampleImu = frame.imu_samples;
+        this.prevSampleT = frame.t;
+        this.prevSampleWd = [frame.wd[0], frame.wd[1]];
+
+        // LiDAR scan counter & stall detection + Fault-stop 4-step causal milestone tracker
+        const lidScans = Number(frame.lid_scans ?? 0);
+        const lidDelta =
+          this.prevLidScans !== null && lidScans >= this.prevLidScans ? lidScans - this.prevLidScans : 0;
+        if (this.prevLidScans !== null && lidScans === this.prevLidScans && (frame.run === 1 || (frame.fs ?? 0) !== 0)) {
+          this.lidStallStreak += 1;
+        } else if (lidDelta > 0) {
+          this.lidStallStreak = 0;
+        }
+        this.prevLidScans = lidScans;
+        const lidStalled = this.lidStallStreak >= (this.ui.mode === 'sim' ? 5 : 1) && ((frame.fs & 0x04) !== 0 || this.lidStallStreak >= 2);
+
+        const maxWheelAbs = Math.max(Math.abs(vMeasL), Math.abs(vMeasR));
+        if (frame.run === 1 && maxWheelAbs > this.peakWheelSpeedMps) {
+          this.peakWheelSpeedMps = maxWheelAbs;
+        }
+
+        const fm = { ...this.ui.faultMilestones };
+        if (lidStalled && !fm.lidarStallAt) {
+          fm.lidarStallAt = { t: frame.t, scans: lidScans };
+        }
+        const curFs = Number(frame.fs ?? 0);
+        const curEstop = Number(frame.estop ?? 0);
+        if ((curFs !== 0 || curEstop !== 0) && (this.prevFsVal === 0 || !fm.faultCodeAt)) {
+          fm.faultCodeAt = {
+            t: frame.t,
+            fs: curFs,
+            fsHex: frame.fs_hex || `0x${curFs.toString(16).padStart(2, '0')}`,
+            label: decodeFaultBits(curFs, curEstop),
+          };
+        }
+        if (this.prevRunFlag === 1 && frame.run === 0) {
+          fm.runZeroAt = { t: frame.t };
+        }
+        if (
+          (fm.runZeroAt || fm.faultCodeAt) &&
+          !fm.wheelsZeroAt &&
+          frame.run === 0 &&
+          maxWheelAbs <= 0.025 &&
+          this.peakWheelSpeedMps > 0.04
+        ) {
+          fm.wheelsZeroAt = { t: frame.t, peakBeforeMps: this.peakWheelSpeedMps };
+        }
+        if (curFs === 0 && curEstop === 0 && frame.run === 1 && this.prevRunFlag === 0) {
+          // Starting a clean active run clears old fault stop milestones
+          fm.lidarStallAt = null;
+          fm.faultCodeAt = null;
+          fm.runZeroAt = null;
+          fm.wheelsZeroAt = null;
+          this.peakWheelSpeedMps = maxWheelAbs;
+        }
+        this.ui.faultMilestones = fm;
+        this.prevRunFlag = frame.run;
+        this.prevFsVal = curFs;
+
+        const pathLen =
+          typeof frame.path_len === 'number'
+            ? frame.path_len
+            : Array.isArray(frame.path)
+              ? frame.path.length
+              : 0;
+
         this.telemetry.push({
           t: frame.t,
           gz: frame.gz,
@@ -618,8 +907,22 @@ class RoverWorldStore {
           hz: frame.hz,
           wdL: frame.wd[0],
           wdR: frame.wd[1],
+          vTargetL: Number(vTargetL.toFixed(3)),
+          vTargetR: Number(vTargetR.toFixed(3)),
+          vMeasL: Number(vMeasL.toFixed(3)),
+          vMeasR: Number(vMeasR.toFixed(3)),
+          lidScans,
+          lidDelta,
+          lidStalled,
+          fs: curFs,
+          fsHex: frame.fs_hex || '0x00',
+          run: frame.run,
+          knobRaw,
+          knobPermille,
+          mapOcc: frame.map_occ ?? 0,
+          pathLen,
         });
-        if (this.telemetry.length > 180) this.telemetry.shift();
+        if (this.telemetry.length > 240) this.telemetry.shift();
 
         // Update mission KPIs
         if (frame.run === 1 && this.legStartTimeS === null) {

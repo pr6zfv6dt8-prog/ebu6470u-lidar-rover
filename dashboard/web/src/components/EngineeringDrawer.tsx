@@ -4,6 +4,7 @@ import {
   ChevronUp,
   ClipboardCheck,
   Cpu,
+  Gauge,
   Send,
   Sliders,
   Sparkles,
@@ -89,10 +90,38 @@ export const EngineeringDrawer: React.FC = () => {
                 <span>{label}</span>
               </button>
             ))}
+
+            <button
+              onClick={() => roverStore.updateUi({ showcaseOpen: !ui.showcaseOpen })}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ml-1 border ${
+                ui.showcaseOpen
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40 font-semibold'
+                  : 'bg-slate-900 text-cyan-300 border-cyan-500/30 hover:bg-slate-800'
+              }`}
+            >
+              <Gauge className="w-3.5 h-3.5" />
+              <span>{ui.showcaseOpen ? '收起4项拍摄展示页' : '展开4项拍摄展示页'}</span>
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-4 font-mono text-[11px] text-slate-400">
+        <div className="flex items-center gap-3.5 font-mono text-[11px] text-slate-400">
+          <span>
+            STM32建图/规划:{' '}
+            <strong className="text-emerald-300">map={ui.latestFrame?.map_occ ?? 0}</strong> /{' '}
+            <strong className="text-cyan-300">
+              path=
+              {typeof ui.latestFrame?.path_len === 'number'
+                ? ui.latestFrame.path_len
+                : ui.latestFrame?.path?.length ?? 0}
+            </strong>
+          </span>
+          <span>
+            电位器:{' '}
+            <strong className="text-sky-300">
+              {ui.knobState.raw}/{(ui.knobState.permille / 10).toFixed(0)}%
+            </strong>
+          </span>
           <span>
             故障位:{' '}
             <strong className={(ui.latestFrame?.fs ?? 0) !== 0 ? 'text-rose-400' : 'text-emerald-400'}>
@@ -100,7 +129,6 @@ export const EngineeringDrawer: React.FC = () => {
             </strong>
           </span>
           <span>复位源: {ui.latestFrame?.rst ?? '--'}</span>
-          <span>重规划: {ui.latestFrame?.replans ?? 0} 次</span>
         </div>
       </div>
 

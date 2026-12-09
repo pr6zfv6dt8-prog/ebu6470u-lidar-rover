@@ -32,6 +32,13 @@ class MockRover:
         self.gy = 0.35
         self.v = 0.0
         self.w = 0.0
+        self.lid_scans = 240
+        self.imu_samples = 1200
+        self.knob_enabled = False
+        self.knob_raw = 3072
+        self.knob_permille = 750
+        self.fs = 0
+        self.lidar_stalled = False
         self.silence_until = 0.0
         self.stop_evt = threading.Event()
         self.rx_commands: list[str] = []
@@ -62,12 +69,14 @@ class MockRover:
     def emit_amr(self, dl: float = 0.0, dr: float = 0.0) -> None:
         gz = self.w * 57.2958
         gpk = abs(gz) + (4.2 if self.running else 0.1)
+        path_n = 14 if self.running else 0
         self.emit(
             f"AMR st={self.state} run={1 if self.running else 0} "
-            f"pose={self.x:.2f},{self.y:.2f},{self.th:.2f} icp=0 map=320 path=14 "
+            f"pose={self.x:.2f},{self.y:.2f},{self.th:.2f} icp=0 map=320 path={path_n} "
             f"np=0.0 diag=0 front=0.72 left=0.35 right=0.34 glo=-20 gd=12 scan=2400 "
-            f"cmd={self.v:.2f},{self.w:.2f} imu=1200/0 gz={gz:.1f} gpk={gpk:.1f} bad=0 "
-            f"lid=40000/240/0 gaps=0 flt=0 rty=0 fs=0x00 knob=0/1000 es=0 e1=0 "
+            f"cmd={self.v:.2f},{self.w:.2f} imu={self.imu_samples}/0 gz={gz:.1f} gpk={gpk:.1f} bad=0 "
+            f"lid=40000/{self.lid_scans}/0 gaps=0 flt=0 rty=0 fs=0x{self.fs:02x} "
+            f"knob={self.knob_raw}/{self.knob_permille} es={1 if (self.fs & 1) else 0} e1=0 "
             f"hz=4200 oz=8 iz=6 sk=1 mp=2 rb=1 wd={dl:.3f},{dr:.3f} rst=pin"
         )
 
@@ -89,6 +98,9 @@ class MockRover:
             tick_idx += 1
             now = time.time()
             with self.lock:
+                self.imu_samples += 33
+                if not self.lidar_stalled:
+                    self.lid_scans += 3
                 if now < self.silence_until:
                     continue
                 if self.running:
@@ -105,15 +117,18 @@ class MockRover:
                     target_th = math.atan2(dy, dx)
                     err = math.atan2(math.sin(target_th - self.th), math.cos(target_th - self.th))
                     self.w = max(-1.0, min(1.0, err * 1.8))
-                    self.v = 0.30 if abs(err) < 0.45 else 0.08
+                    scale = (self.knob_permille / 1000.0) if self.knob_enabled else 1.0
+                    self.v = (0.30 if abs(err) < 0.45 else 0.08) * scale
                     dt = 0.33
                     self.th = math.atan2(math.sin(self.th + self.w * dt), math.cos(self.th + self.w * dt))
                     self.x += self.v * math.cos(self.th) * dt
                     self.y += self.v * math.sin(self.th) * dt
-                    self.emit(self.build_l_frame())
+                    if not self.lidar_stalled:
+                        self.emit(self.build_l_frame())
                     if tick_idx % 3 == 0:
-                        step_d = self.v * 1.0
-                        self.emit_amr(step_d, step_d)
+                        step_l = (self.v - 0.08 * self.w) * 1.0
+                        step_r = (self.v + 0.08 * self.w) * 1.0
+                        self.emit_amr(step_l, step_r)
                 else:
                     if tick_idx % 3 == 0:
                         self.emit_amr(0.0, 0.0)
@@ -141,7 +156,33 @@ class MockRover:
             elif cmd == "X":
                 self.running = False
                 self.v, self.w = 0.0, 0.0
-                self.emit("BT: STOP")
+                if self.fs != 0:
+                    self.fs = 0
+                    self.lidar_stalled = False
+                    self.emit("BT: STOP, cleared")
+                else:
+                    self.emit("BT: STOP")
+            elif cmd == "K":
+                self.knob_enabled = not self.knob_enabled
+                self.emit(
+                    f"BT: KNOB {'on' if self.knob_enabled else 'off'} "
+                    f"raw={self.knob_raw} permille={self.knob_permille}"
+                )
+            elif cmd == "KNOB" and len(parts) >= 2:
+                self.knob_raw = max(0, min(4095, int(parts[1])))
+                scaled = ((self.knob_raw * 1000) + 2047) // 4095
+                self.knob_permille = 0 if scaled <= 20 else scaled
+                self.emit_amr(0.0, 0.0)
+            elif cmd == "FAULT" and len(parts) >= 2:
+                prev_fs = self.fs
+                self.fs = int(parts[1], 16) if parts[1].startswith("0x") else int(parts[1])
+                self.lidar_stalled = (self.fs & 0x04) != 0
+                if self.fs != 0:
+                    self.running = False
+                    self.v, self.w = 0.0, 0.0
+                    self.state = "FAULT"
+                self.emit(f"FAULT fs=0x{self.fs:02x} was=0x{prev_fs:02x} es={'btn' if (self.fs & 1) else 'none'}")
+                self.emit_amr(0.0, 0.0)
             elif cmd == "B":
                 self.emit_mb48()
             elif cmd == "V":

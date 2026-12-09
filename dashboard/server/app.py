@@ -129,6 +129,9 @@ def ensure_sim_binary() -> Path:
             os.replace(tmp_exe, SIM_EXE)
             _CACHED_SIM_EXE = SIM_EXE
         except OSError:
+            import atexit
+
+            atexit.register(lambda p=tmp_exe: p.unlink(missing_ok=True))
             _CACHED_SIM_EXE = tmp_exe
         _CACHED_SIM_MTIME = _CACHED_SIM_EXE.stat().st_mtime
         return _CACHED_SIM_EXE
@@ -154,7 +157,10 @@ def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
         wd_l, wd_r = (float(v) for v in kv.get("wd", "0,0").split(","))
         imu_parts = kv.get("imu", "0/0").split("/")
         lid_parts = kv.get("lid", "0/0/0").split("/")
+        knob_parts = kv.get("knob", "0/1000").split("/")
         fs_val = int(kv.get("fs", "0x00"), 16)
+        knob_raw = int(knob_parts[0]) if len(knob_parts) > 0 and knob_parts[0] else 0
+        knob_permille = int(knob_parts[1]) if len(knob_parts) > 1 and knob_parts[1] else 1000
     except ValueError:
         return None
 
@@ -185,6 +191,8 @@ def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
         "gaps": int(kv.get("gaps", "0")),
         "fs": fs_val,
         "fs_hex": f"0x{fs_val:02x}",
+        "knob_raw": knob_raw,
+        "knob_permille": knob_permille,
         "estop": int(kv.get("es", "0")),
         "hz": int(kv.get("hz", "0")),
         "iz_ms": int(kv.get("iz", "0")),
@@ -254,6 +262,16 @@ class RoverHub:
         self.wd_accum: List[float] = [0.0, 0.0]
         self.live_grid: List[str] = ["U"] * (MAP_W * MAP_H)
         self.live_lo: List[int] = [0] * (MAP_W * MAP_H)
+        self.host_live_grid: List[str] = ["U"] * (MAP_W * MAP_H)
+        self.host_live_lo: List[int] = [0] * (MAP_W * MAP_H)
+        self.stm32_readback_grid: List[str] = ["U"] * (MAP_W * MAP_H)
+        self.stm32_map_kind: Optional[str] = None  # 'MB48' | 'MAP96'
+        self.stm32_map_ts: Optional[str] = None
+        self.knob_enabled: bool = False
+        self.knob_raw: int = 0
+        self.knob_permille: int = 1000
+        self.last_amr_imu_samples: Optional[int] = None
+        self.last_amr_wall_ts: Optional[float] = None
         self.map_parse_mode: Optional[str] = None  # 'MAP96' | 'MB48'
         self.live_view12: Optional[List[float]] = None
         self.latest_frame: Optional[Dict[str, Any]] = None
@@ -278,6 +296,11 @@ class RoverHub:
         self.sim_running: bool = False
         self.sim_maze_cache: Optional[Dict[str, Any]] = None
         self.sim_map_cache: Optional[Dict[str, Any]] = None
+        self.sim_prev_wd: Optional[List[float]] = None
+        self.sim_prev_t: Optional[float] = None
+        self.sim_fault_latched: int = 0
+        self.sim_lidar_stalled: bool = False
+        self.sim_lid_scans: int = 0
         self.reference_path: List[List[float]] = []
 
         # Recording & Replay
@@ -401,11 +424,22 @@ class RoverHub:
             if self.mode == "sim":
                 await self.broadcast(msg, record=True)
         elif mtype == "map":
+            msg["map_source"] = "sim_onboard"
+            msg["stm32_rle"] = msg.get("rle", "9216U")
+            msg["stm32_occ"] = msg.get("occ", 0)
+            msg["stm32_kind"] = "SIM_OGM96"
+            msg["stm32_ts"] = time.strftime("%H:%M:%S")
             self.sim_map_cache = msg
             if self.mode == "sim":
                 await self.broadcast(msg, record=True)
         elif mtype == "ack":
             ack_text = msg.get("msg", "")
+            if ack_text.startswith("BT: START"):
+                self.sim_prev_wd = None
+                self.sim_prev_t = None
+                self.sim_fault_latched = 0
+                self.sim_lidar_stalled = False
+                self.sim_lid_scans = 0
             await self.broadcast({"type": "terminal", "dir": "rx", "line": ack_text})
             if self.expected_ack_prefix and ack_text.startswith(self.expected_ack_prefix):
                 if self.last_ack_event:
@@ -413,9 +447,43 @@ class RoverHub:
         elif mtype == "frame":
             msg["source"] = "sim"
             msg["ray_mode"] = "full72"
-            msg["fs"] = 0
-            msg["fs_hex"] = "0x00"
+            step_n = int(msg.get("step", 0))
+            if not self.sim_lidar_stalled and bool(msg.get("run") == 1):
+                self.sim_lid_scans = 100 + (step_n // 5)
+            elif self.sim_lid_scans == 0:
+                self.sim_lid_scans = 100
+            msg["lid_scans"] = self.sim_lid_scans
+            msg["path_len"] = len(msg.get("path", []))
+            msg["fs"] = self.sim_fault_latched
+            msg["fs_hex"] = f"0x{self.sim_fault_latched:02x}"
             msg["rst"] = "sim"
+            msg["knob_raw"] = self.knob_raw if self.knob_enabled else 4095
+            msg["knob_permille"] = self.knob_permille if self.knob_enabled else 1000
+            msg["knob_enabled"] = self.knob_enabled
+            cv, cw = msg.get("cmd", [0.0, 0.0])
+            scale = (msg["knob_permille"] / 1000.0) if self.knob_enabled else 1.0
+            cap = 0.74 * scale
+            if msg.get("run") == 1 and self.sim_fault_latched == 0:
+                wl_t = max(-cap, min(cap, cv - 0.080 * cw))
+                wr_t = max(-cap, min(cap, cv + 0.080 * cw))
+            else:
+                wl_t, wr_t = 0.0, 0.0
+            cur_wd = msg.get("wd", [0.0, 0.0])
+            cur_t = float(msg.get("t", 0.0))
+            if self.sim_prev_wd is not None and self.sim_prev_t is not None and (cur_t - self.sim_prev_t) > 1e-4:
+                dt_s = cur_t - self.sim_prev_t
+                wl_m = (cur_wd[0] - self.sim_prev_wd[0]) / dt_s
+                wr_m = (cur_wd[1] - self.sim_prev_wd[1]) / dt_s
+            else:
+                vel = msg.get("vel", [0.0, 0.0])
+                wl_m = vel[0] - 0.080 * vel[1]
+                wr_m = vel[0] + 0.080 * vel[1]
+            if msg.get("run") != 1:
+                wl_m, wr_m = 0.0, 0.0
+            self.sim_prev_wd = [cur_wd[0], cur_wd[1]]
+            self.sim_prev_t = cur_t
+            msg["wheel_target"] = [round(wl_t, 3), round(wr_t, 3)]
+            msg["wheel_meas"] = [round(wl_m, 3), round(wr_m, 3)]
             self.sim_running = bool(msg.get("run") == 1)
             self.latest_frame = msg
             if self.mode == "sim":
@@ -548,6 +616,13 @@ class RoverHub:
             self.wd_accum = [0.0, 0.0]
             self.live_grid = ["U"] * (MAP_W * MAP_H)
             self.live_lo = [0] * (MAP_W * MAP_H)
+            self.host_live_grid = ["U"] * (MAP_W * MAP_H)
+            self.host_live_lo = [0] * (MAP_W * MAP_H)
+            self.stm32_readback_grid = ["U"] * (MAP_W * MAP_H)
+            self.stm32_map_kind = None
+            self.stm32_map_ts = None
+            self.last_amr_imu_samples = None
+            self.last_amr_wall_ts = None
             self.serial_stop_evt.clear()
             self.serial_thread = threading.Thread(target=self._bt_reader_worker, daemon=True)
             self.serial_thread.start()
@@ -617,6 +692,13 @@ class RoverHub:
             self.wd_accum = [0.0, 0.0]
             self.live_grid = ["U"] * (MAP_W * MAP_H)
             self.live_lo = [0] * (MAP_W * MAP_H)
+            self.host_live_grid = ["U"] * (MAP_W * MAP_H)
+            self.host_live_lo = [0] * (MAP_W * MAP_H)
+            self.stm32_readback_grid = ["U"] * (MAP_W * MAP_H)
+            self.stm32_map_kind = None
+            self.stm32_map_ts = None
+            self.last_amr_imu_samples = None
+            self.last_amr_wall_ts = None
             self.serial_stop_evt.clear()
             self.serial_thread = threading.Thread(target=self._bt_reader_worker, daemon=True)
             self.serial_thread.start()
@@ -760,16 +842,20 @@ class RoverHub:
                 await self.broadcast(evt, record=True)
                 if self.latest_frame and "pose" in self.latest_frame:
                     self._integrate_live_rays(self.latest_frame["pose"], l_rays)
-                    await self._emit_live_map()
+                    await self._emit_live_map(map_source="host_l36")
             return
 
         # 2) Map headers & progressive rows (`MAP 96 96 ...` or `MB 48 ...`)
         if stripped.startswith("MAP "):
             self.map_parse_mode = "MAP96"
+            self.stm32_readback_grid = ["U"] * (MAP_W * MAP_H)
+            self.stm32_map_kind = "MAP96"
             await self.broadcast({"type": "terminal", "dir": "rx", "line": stripped})
             return
         if stripped.startswith("MB "):
             self.map_parse_mode = "MB48"
+            self.stm32_readback_grid = ["U"] * (MAP_W * MAP_H)
+            self.stm32_map_kind = "MB48"
             await self.broadcast({"type": "terminal", "dir": "rx", "line": stripped})
             return
 
@@ -779,11 +865,12 @@ class RoverHub:
             chars = m_row.group(2)
             if self.map_parse_mode == "MAP96" and row_idx < MAP_H:
                 for x, ch in enumerate(chars[:MAP_W]):
-                    self.live_grid[row_idx * MAP_W + x] = (
-                        "O" if ch == "#" else ("F" if ch == "." else "U")
-                    )
+                    cell_v = "O" if ch == "#" else ("F" if ch == "." else "U")
+                    self.stm32_readback_grid[row_idx * MAP_W + x] = cell_v
+                    self.live_grid[row_idx * MAP_W + x] = cell_v
                 if row_idx % 8 == 7 or row_idx == MAP_H - 1:
-                    await self._emit_live_map()
+                    self.stm32_map_ts = time.strftime("%H:%M:%S")
+                    await self._emit_live_map(map_source="stm32_map96")
                 if row_idx >= MAP_H - 1:
                     self.map_parse_mode = None
                 return
@@ -794,25 +881,85 @@ class RoverHub:
                         for dx in range(2):
                             idx = (row_idx * 2 + dy) * MAP_W + (x * 2 + dx)
                             if val == "O":
+                                self.stm32_readback_grid[idx] = "O"
                                 self.live_grid[idx] = "O"
-                            elif self.live_grid[idx] == "O":
-                                self.live_grid[idx] = "U"
+                            else:
+                                self.stm32_readback_grid[idx] = "U"
+                                if self.live_grid[idx] == "O":
+                                    self.live_grid[idx] = "U"
                 if row_idx % 6 == 0:
-                    await self._emit_live_map()
+                    self.stm32_map_ts = time.strftime("%H:%M:%S")
+                    await self._emit_live_map(map_source="stm32_mb48")
                 if row_idx == 0:
                     self.map_parse_mode = None
                 return
 
         await self.broadcast({"type": "terminal", "dir": "rx", "line": stripped})
 
-        # 3) Command echo ACKs (`BT: START`, `BT: GOAL`, `BT: GO`, `BT: STOP`)
+        # 2.5) Immediate FAULT transition line `FAULT fs=0x.. was=0x.. es=..`
+        if stripped.startswith("FAULT "):
+            f_kv: Dict[str, str] = {}
+            for tok in stripped.split()[1:]:
+                if "=" in tok:
+                    fk, fv = tok.split("=", 1)
+                    f_kv[fk] = fv
+            try:
+                f_val = int(f_kv.get("fs", "0x00"), 16)
+            except ValueError:
+                f_val = 0
+            await self.broadcast(
+                {
+                    "type": "fault_event",
+                    "fs": f_val,
+                    "fs_hex": f"0x{f_val:02x}",
+                    "was_hex": f_kv.get("was", "0x00"),
+                    "es_src": f_kv.get("es", "none"),
+                    "ts": time.strftime("%H:%M:%S"),
+                },
+                record=True,
+            )
+            return
+
+        # 3) Command echo ACKs (`BT: START`, `BT: GOAL`, `BT: GO`, `BT: STOP`, `BT: KNOB`)
         if stripped.startswith("BT:"):
+            if stripped.startswith("BT: KNOB "):
+                # Format: `BT: KNOB on raw=2048 permille=500`
+                parts = stripped.split()
+                if len(parts) >= 3:
+                    self.knob_enabled = parts[2].lower() == "on"
+                for tok in parts[3:]:
+                    if tok.startswith("raw="):
+                        try:
+                            self.knob_raw = int(tok.split("=", 1)[1])
+                        except ValueError:
+                            pass
+                    elif tok.startswith("permille="):
+                        try:
+                            self.knob_permille = int(tok.split("=", 1)[1])
+                        except ValueError:
+                            pass
+                await self.broadcast(
+                    {
+                        "type": "knob_state",
+                        "enabled": self.knob_enabled,
+                        "raw": self.knob_raw,
+                        "permille": self.knob_permille,
+                    },
+                    record=True,
+                )
             if stripped.startswith("BT: START"):
                 self.start_set_since_connect = True
                 self.wd_accum = [0.0, 0.0]
                 self.live_grid = ["U"] * (MAP_W * MAP_H)
                 self.live_lo = [0] * (MAP_W * MAP_H)
-                await self._emit_live_map()
+                self.host_live_grid = ["U"] * (MAP_W * MAP_H)
+                self.host_live_lo = [0] * (MAP_W * MAP_H)
+                self.stm32_readback_grid = ["U"] * (MAP_W * MAP_H)
+                self.stm32_map_kind = None
+                self.stm32_map_ts = None
+                self.last_amr_imu_samples = None
+                self.last_amr_wall_ts = None
+                await self._emit_live_map(map_source="host_l36")
             if self.expected_ack_prefix and stripped.startswith(self.expected_ack_prefix):
                 if self.last_ack_event:
                     self.last_ack_event.set()
@@ -832,22 +979,51 @@ class RoverHub:
         # 5) Main 1 Hz `AMR st=...` telemetry line
         amr = parse_amr_line(stripped)
         if amr is not None:
-            self.last_live_telemetry_at = time.time()
+            now_wall = time.time()
+            self.last_live_telemetry_at = now_wall
             if self.telemetry_silence_s > 0.0:
                 self.telemetry_silence_s = 0.0
                 await self.broadcast({"type": "telemetry_silence", "silence_s": 0.0})
+            self.knob_raw = amr["knob_raw"]
+            self.knob_permille = amr["knob_permille"]
+            # Authoritative STM32 time step from 100 Hz IMU counter (immune to BT burst jitter)
+            dt_hw = 1.0
+            if self.last_amr_imu_samples is not None:
+                d_imu = amr["imu_samples"] - self.last_amr_imu_samples
+                if 30 <= d_imu <= 300:
+                    dt_hw = d_imu * 0.010
+                elif self.last_amr_wall_ts is not None:
+                    dt_hw = max(0.4, min(2.5, now_wall - self.last_amr_wall_ts))
+            elif self.last_amr_wall_ts is not None:
+                dt_hw = max(0.4, min(2.5, now_wall - self.last_amr_wall_ts))
+            self.last_amr_imu_samples = amr["imu_samples"]
+            self.last_amr_wall_ts = now_wall
+
+            wl_meas = round(amr["wd_delta"][0] / dt_hw, 3)
+            wr_meas = round(amr["wd_delta"][1] / dt_hw, 3)
+            cv, cw = amr["cmd"]
+            scale = (self.knob_permille / 1000.0) if self.knob_enabled else 1.0
+            cap = 0.74 * scale
+            if amr["run"] == 1 and amr["fs"] == 0 and amr["estop"] == 0:
+                wl_tgt = round(max(-cap, min(cap, cv - 0.080 * cw)), 3)
+                wr_tgt = round(max(-cap, min(cap, cv + 0.080 * cw)), 3)
+            else:
+                wl_tgt, wr_tgt = 0.0, 0.0
+
             self.wd_accum[0] = round(self.wd_accum[0] + amr["wd_delta"][0], 3)
             self.wd_accum[1] = round(self.wd_accum[1] + amr["wd_delta"][1], 3)
             frame = {
                 "type": "frame",
                 "source": "live",
-                "t": round(time.time() - self.run_started_at, 2) if self.run_started_at else 0.0,
+                "t": round(now_wall - self.run_started_at, 2) if self.run_started_at else 0.0,
                 "state": amr["state"],
                 "run": amr["run"],
                 "pose": amr["pose"],
                 "goal": self.start_xy if amr["state"] == "RETURN" else self.goal_xy,
                 "start": self.start_xy,
                 "cmd": amr["cmd"],
+                "wheel_target": [wl_tgt, wr_tgt],
+                "wheel_meas": [wl_meas, wr_meas],
                 "front": amr["front"],
                 "left": amr["left"],
                 "right": amr["right"],
@@ -867,6 +1043,9 @@ class RoverHub:
                 "imu_errors": amr["imu_errors"],
                 "fs": amr["fs"],
                 "fs_hex": amr["fs_hex"],
+                "knob_raw": amr["knob_raw"],
+                "knob_permille": amr["knob_permille"],
+                "knob_enabled": self.knob_enabled,
                 "estop": amr["estop"],
                 "rst": amr["rst"],
                 "exit_time_s": amr["exit_time_s"],
@@ -967,6 +1146,11 @@ class RoverHub:
         saved_start_set = self.start_set_since_connect
         saved_grid = list(self.live_grid)
         saved_lo = list(self.live_lo)
+        saved_host_grid = list(self.host_live_grid)
+        saved_host_lo = list(self.host_live_lo)
+        saved_stm32_grid = list(self.stm32_readback_grid)
+        saved_stm32_kind = self.stm32_map_kind
+        saved_stm32_ts = self.stm32_map_ts
         saved_wd = list(self.wd_accum)
         try:
             await self.broadcast(
@@ -980,6 +1164,11 @@ class RoverHub:
             self.start_set_since_connect = saved_start_set
             self.live_grid = saved_grid
             self.live_lo = saved_lo
+            self.host_live_grid = saved_host_grid
+            self.host_live_lo = saved_host_lo
+            self.stm32_readback_grid = saved_stm32_grid
+            self.stm32_map_kind = saved_stm32_kind
+            self.stm32_map_ts = saved_stm32_ts
             self.wd_accum = saved_wd
             if res.get("ok"):
                 await self.broadcast(
@@ -1053,6 +1242,9 @@ class RoverHub:
                     v = max(-40, self.live_lo[idx] - 2)
                     self.live_lo[idx] = v
                     self.live_grid[idx] = "O" if v > 8 else ("F" if v < -3 else "U")
+                    hv = max(-40, self.host_live_lo[idx] - 2)
+                    self.host_live_lo[idx] = hv
+                    self.host_live_grid[idx] = "O" if hv > 8 else ("F" if hv < -3 else "U")
                 t += 0.045
             if hit:
                 cx = int(math.floor((px + ca * r - MAP_OX) / MAP_RES))
@@ -1062,9 +1254,14 @@ class RoverHub:
                     v = min(60, self.live_lo[idx] + 12)
                     self.live_lo[idx] = v
                     self.live_grid[idx] = "O" if v > 8 else ("F" if v < -3 else "U")
+                    hv = min(60, self.host_live_lo[idx] + 12)
+                    self.host_live_lo[idx] = hv
+                    self.host_live_grid[idx] = "O" if hv > 8 else ("F" if hv < -3 else "U")
 
-    async def _emit_live_map(self) -> None:
+    async def _emit_live_map(self, map_source: str = "host_l36") -> None:
         occ = sum(1 for c in self.live_grid if c == "O")
+        host_occ = sum(1 for c in self.host_live_grid if c == "O")
+        stm32_occ = sum(1 for c in self.stm32_readback_grid if c == "O")
         msg = {
             "type": "map",
             "w": MAP_W,
@@ -1074,6 +1271,13 @@ class RoverHub:
             "res": MAP_RES,
             "occ": occ,
             "rle": encode_grid_rle(self.live_grid),
+            "map_source": map_source,
+            "host_occ": host_occ,
+            "host_rle": encode_grid_rle(self.host_live_grid),
+            "stm32_occ": stm32_occ,
+            "stm32_rle": encode_grid_rle(self.stm32_readback_grid),
+            "stm32_kind": self.stm32_map_kind,
+            "stm32_ts": self.stm32_map_ts,
         }
         await self.broadcast(msg, record=True)
 
@@ -1578,6 +1782,69 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                         elif cmd_str == "G":
                             await hub.send_command_wait_ack("G", "BT: GO")
                             hub.sim_running = True
+                        elif cmd_str.upper() == "K":
+                            hub.knob_enabled = not hub.knob_enabled
+                            if hub.knob_raw == 0:
+                                hub.knob_raw = 2867
+                                hub.knob_permille = 700
+                            line_ack = f"BT: KNOB {'on' if hub.knob_enabled else 'off'} raw={hub.knob_raw} permille={hub.knob_permille}"
+                            await hub.broadcast({"type": "terminal", "dir": "rx", "line": line_ack})
+                            await hub.broadcast(
+                                {
+                                    "type": "knob_state",
+                                    "enabled": hub.knob_enabled,
+                                    "raw": hub.knob_raw,
+                                    "permille": hub.knob_permille,
+                                }
+                            )
+                        elif cmd_str.upper() in ("B", "D"):
+                            if hub.sim_map_cache:
+                                m_copy = dict(hub.sim_map_cache)
+                                m_copy["map_source"] = "stm32_map96" if cmd_str.upper() == "D" else "stm32_mb48"
+                                m_copy["stm32_kind"] = "MAP96" if cmd_str.upper() == "D" else "MB48"
+                                m_copy["stm32_ts"] = time.strftime("%H:%M:%S")
+                                await hub.broadcast(m_copy)
+
+            elif action == "sim_set_knob":
+                if hub.mode == "sim":
+                    raw_v = max(0, min(4095, int(msg.get("raw", 4095))))
+                    hub.knob_raw = raw_v
+                    scaled = ((raw_v * 1000) + 2047) // 4095
+                    hub.knob_permille = 0 if scaled <= 20 else scaled
+                    if "enabled" in msg:
+                        hub.knob_enabled = bool(msg["enabled"])
+                    await hub.broadcast(
+                        {
+                            "type": "knob_state",
+                            "enabled": hub.knob_enabled,
+                            "raw": hub.knob_raw,
+                            "permille": hub.knob_permille,
+                        }
+                    )
+
+            elif action == "sim_inject_fault":
+                if hub.mode == "sim":
+                    fs_code = int(msg.get("fs", 4))
+                    if fs_code == 0:
+                        hub.sim_fault_latched = 0
+                        hub.sim_lidar_stalled = False
+                    else:
+                        prev_fs = hub.sim_fault_latched
+                        hub.sim_lidar_stalled = (fs_code & 0x04) != 0
+                        hub.sim_fault_latched = fs_code
+                        hub.sim_running = False
+                        await hub._send_sim_cmd("STOP", expected_lines=2)
+                        await hub.broadcast(
+                            {
+                                "type": "fault_event",
+                                "fs": fs_code,
+                                "fs_hex": f"0x{fs_code:02x}",
+                                "was_hex": f"0x{prev_fs:02x}",
+                                "es_src": "btn" if (fs_code & 0x01) else "none",
+                                "ts": time.strftime("%H:%M:%S"),
+                            },
+                            record=True,
+                        )
 
             elif action == "update_guard":
                 for k in (
