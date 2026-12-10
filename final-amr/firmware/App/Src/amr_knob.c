@@ -27,7 +27,7 @@ uint32_t amr_knob_errors(void) { return error_count; }
 
 float amr_knob_scale(void)
 {
-    if (!knob_enabled || sample_count == 0u) return 1.0f;
+    if (!knob_enabled) return 1.0f;
     return (float)permille_value / 1000.0f;
 }
 
@@ -51,14 +51,6 @@ void amr_knob_init(void)
     for (volatile uint32_t i = 0; i < 4000u; ++i) {
         __NOP();
     }
-
-    filtered_q8 = 0;
-    raw_sample = 0;
-    permille_value = 0;
-    sample_count = 0;
-    error_count = 0;
-    last_sample = 0;
-    knob_enabled = false;
 }
 
 static bool adc_sample(uint16_t *out)
@@ -69,6 +61,7 @@ static bool adc_sample(uint16_t *out)
     while (!(ADC1->SR & ADC_SR_EOC)) {
         if (!--guard) {
             ++error_count;
+            permille_value = 0;
             return false;
         }
     }

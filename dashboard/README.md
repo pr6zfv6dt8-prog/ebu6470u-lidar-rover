@@ -35,6 +35,8 @@ npm run build    # 构建静态包到 dashboard/web/dist
 - **自动安全护栏 & 流式波形 & L0–L5 阶梯验收打卡**：支持超时、前向极限距离、故障位 `fs!=0` 与直道偏航角自动急停；实时绘制 `gz/gpk`（含 `±250 °/s` 饱和线）、双轮位移 `wd` 与 `hz` 曲线；一键将验收快照追加至 `dashboard/reports/acceptance_log_2026-12-07.md`。
 - **3D 扩展接口预留**：`roverStore.ts` 将世界坐标占据栅格、激光命中点云与车体位姿抽象为共享数据总线，后续可直接挂载 Three.js (`@react-three/fiber`) 3D 视口。
 
+在实车模式展开产品展示面板第 4 项，可以查看 Rotation X3 的原始 ADC、滤波比例和启用状态。第 2 项显示轮速，实车的实测曲线由编码器位移换算，目标曲线由规划指令估算。接线和两档演示步骤见 [Rotation X3](../final-amr/README.md#rotation-x3-wiring-and-demonstration)。
+
 ## 3. 实车蓝牙 36 束实时激光帧协议（`L <72 hex>`，可选固件微扩展）
 
 - 未烧录扩展帧时，实车模式自动渲染 `AMR` 遥测中的 `front / left / right` 动态测距波束锥、`V` 探针的 `VIEW2` 12 扇区轮廓与 `B / D` 栅格地图。

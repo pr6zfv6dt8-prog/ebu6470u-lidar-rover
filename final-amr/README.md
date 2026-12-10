@@ -64,7 +64,7 @@ port (USART2, 115200), one command per line:
 | `E x y` | set the exit cell centre in metres |
 | `F <m>` | bench: drive a fixed distance at 0.14 m/s and report the travelled length |
 | `C` | bench: four 400 ms pulses at ±600 permille, prints L+/L-/R+/R- encoder deltas |
-| `K` | toggle the potentiometer speed limit (`knob` telemetry shows raw and permille) |
+| `K` | toggle Rotation X3 speed scaling (`knob` reports ADC, permille and enable state) |
 | `M` | toggle telemetry mirroring to the Bluetooth link |
 
 Telemetry line, once per second:
@@ -72,12 +72,13 @@ Telemetry line, once per second:
 ```
 AMR st=TO_EXIT run=1 pose=1.05,1.75,0.02 icp=1 map=214 path=9 scan=24811
     cmd=0.38,0.05 imu=1234/0 lid=482910/412/0 gaps=0 flt=0 rty=0
-    fs=0x00 knob=4095/1000 es=0 e1=1 rst=por
+    fs=0x00 knob=2048/500/1 es=0 e1=1 rst=por
 ```
 
 `fs` is the fault bitmap, `es` the emergency-stop latch, `e1` whether the PA1
 stop channel was usable at power-up, `rst` the reset cause. A change of `fs`
 also prints a separate `FAULT fs=... was=... es=btn|ext|none` line.
+`knob=2048/500/1` means ADC 2048, 50% of normal navigation speed, and scaling enabled.
 
 ### Platform safety
 
@@ -137,13 +138,40 @@ can log a run to CSV for the report.
    right direction, D12/PA6 left PWM, D4/PB5 left direction, E1A PC6 / E1B PC7,
    E2A PA15 / E2B PB3, LiDAR PA9/PA10, IMU and OLED on PB8/PB9, HC-04 on
    PB10/PC11.
-2. The potentiometer (PA0) and the external stop button (PA1) are **not** in that
-   table. PA0/PA1 come from `block2-motor-control/README.md:12-13`; whether this
-   car still carries them is unverified. Keep `K` off and read `e1` before
-   trusting either channel.
-2. Power the LiDAR from the 5 V rail of the car, not from the ST-Link.
-3. Flash with `UV4 -f final-amr/firmware/MDK-ARM/EBU6470U_AMR.uvprojx`.
-4. Put the robot on the start cell, send `S x y`, send `E x y`, then `GO`.
+2. For the external stop button on PA1, check the `e1` telemetry field before use.
+3. Power the LiDAR from the car's 5 V rail.
+4. Flash with `UV4 -f final-amr/firmware/MDK-ARM/EBU6470U_AMR.uvprojx`.
+5. Put the robot on the start cell, send `S x y`, send `E x y`, then `GO`.
+
+### Rotation X3 wiring and demonstration
+
+Turn off the rover battery and unplug ST-LINK USB before connecting the module.
+Use the silk-screen labels on Rotation X3 and the NUCLEO-F446RE headers.
+
+| Rotation X3 | NUCLEO-F446RE |
+| --- | --- |
+| `OT1` | `A0 / PA0` (Arduino CN8 pin 1) |
+| `VCC` | `3V3` (Arduino CN6 pin 4 or Morpho CN7 pin 16) |
+| `GND` | Common `GND` (Arduino CN6 pin 6 or 7) |
+
+Only `OT1` is needed. Power X3 from 3.3 V to keep its analog output within the
+ADC range. With the rover stopped, connect the dashboard in Live mode, open
+panel 4 in the product showcase, and turn X3 through its range. Allow the next
+telemetry frame to arrive and confirm the ADC reading changes. If the reading
+stays fixed, check the wiring and measure OT1 relative to GND before enabling
+speed scaling.
+
+Set X3 to roughly 40% in the dashboard, then click the `K` toggle once and
+confirm ON. Repeat the same clear straight route with the knob set to 40% and
+70%, setting each value while stopped. Send `S`, `E`, and `G` in order for
+both runs. Record the filtered knob percentage and the **measured** left and
+right encoder wheel speeds on the steady section. Use `X` to stop. The knob's
+zero setting commands zero speed while the mission remains active.
+
+At 100% or with `K` off, navigation uses the original speed profile. After a
+power cycle or hardware reset, enable `K` again for the demonstration. The
+maximum wheel target is 0.74 m/s times the knob gain while enabled. The `F`
+and `C` bench calibration commands keep their fixed settings.
 
 ## Calibration still to do on the bench
 
@@ -152,8 +180,6 @@ can log a run to CSV for the report.
 - `AMR_LEFT_COUNTS_PER_M` / `AMR_RIGHT_COUNTS_PER_M` — push the robot 1.00 m by
   hand and read the counts, or run `F 0.30` on a free floor and measure with a tape.
 - IMU yaw bias — the driver already removes a sampled bias at start-up.
-- Potentiometer: with `K` on, turn the knob and watch `knob=` sweep 0..4095.
-  No movement means the module is not wired; leave `K` off.
 - Emergency stop: hold B1 for 1.5 s, expect `es=1` and `ESTOP  X=CLR` on the
   OLED; `X` must clear it. If `e1=0` at boot, the PA1 channel was ignored.
 - Watchdog: after a run, `rst=iwdg` in the telemetry means the previous session

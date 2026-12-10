@@ -66,16 +66,35 @@ def main() -> None:
 
                 running_frames = 0
                 handshake_running = False
+                moving = False
                 t0 = time.time()
-                while time.time() - t0 < 5.0 and running_frames < 10:
+                while time.time() - t0 < 5.0 and (running_frames < 10 or not moving):
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 2.0))
                     if msg["type"] == "handshake" and msg.get("stage") == "running":
                         handshake_running = True
                     elif msg["type"] == "frame" and msg.get("run") == 1:
                         assert len(msg.get("rays", [])) == 72
                         running_frames += 1
+                        moving |= max(map(abs, msg['wheel_meas'])) > 0.05
 
                 assert handshake_running and running_frames >= 10, (handshake_running, running_frames)
+
+                assert moving, 'C-Sim wheels did not move before the knob test'
+                # The zero setting must stop the simulated wheels, including the physical model.
+                await ws.send(json.dumps({"action": "sim_set_knob", "raw": 0, "enabled": True}))
+                stop_deadline = time.monotonic() + 3.0
+                while time.monotonic() < stop_deadline:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), 2.0))
+                    if (
+                        msg.get("source") == "sim" and msg.get("run") == 1
+                        and msg.get("knob_enabled") is True and msg.get("knob_permille") == 0
+                        and max(map(abs, msg["cmd"])) > 0.05
+                        and msg.get("wheel_target") == msg.get("wheel_meas") == [0.0, 0.0]
+                    ):
+                        break
+                else:
+                    raise AssertionError("C-Sim wheels did not stop with the knob at zero")
+                await ws.send(json.dumps({"action": "sim_set_knob", "raw": 4095, "enabled": False}))
 
                 await ws.send(json.dumps({"action": "compute_reference", "seed": 1, "sx": 0.35, "sy": 0.35, "gx": 3.15, "gy": 3.15}))
                 got_ref = False
@@ -160,7 +179,10 @@ def main() -> None:
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 2.0))
                     if msg.get("type") == "knob_state" and msg.get("enabled") is True:
                         got_knob_evt = True
-                    elif msg.get("type") == "frame" and msg.get("knob_raw") == 2048 and 495 <= int(msg.get("knob_permille", 0)) <= 505:
+                    elif (
+                        msg.get("source") == "live" and msg.get("knob_enabled") is True
+                        and msg.get("knob_raw") == 2048 and msg.get("knob_permille") == 500
+                    ):
                         got_knob_frame = True
                 assert got_knob_evt and got_knob_frame, (got_knob_evt, got_knob_frame)
 

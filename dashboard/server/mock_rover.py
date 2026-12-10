@@ -76,7 +76,7 @@ class MockRover:
             f"np=0.0 diag=0 front=0.72 left=0.35 right=0.34 glo=-20 gd=12 scan=2400 "
             f"cmd={self.v:.2f},{self.w:.2f} imu={self.imu_samples}/0 gz={gz:.1f} gpk={gpk:.1f} bad=0 "
             f"lid=40000/{self.lid_scans}/0 gaps=0 flt=0 rty=0 fs=0x{self.fs:02x} "
-            f"knob={self.knob_raw}/{self.knob_permille} es={1 if (self.fs & 1) else 0} e1=0 "
+            f"knob={self.knob_raw}/{self.knob_permille}/{int(self.knob_enabled)} es={1 if (self.fs & 1) else 0} e1=0 "
             f"hz=4200 oz=8 iz=6 sk=1 mp=2 rb=1 wd={dl:.3f},{dr:.3f} rst=pin"
         )
 
@@ -118,16 +118,17 @@ class MockRover:
                     err = math.atan2(math.sin(target_th - self.th), math.cos(target_th - self.th))
                     self.w = max(-1.0, min(1.0, err * 1.8))
                     scale = (self.knob_permille / 1000.0) if self.knob_enabled else 1.0
-                    self.v = (0.30 if abs(err) < 0.45 else 0.08) * scale
+                    self.v = 0.30 if abs(err) < 0.45 else 0.08
                     dt = 0.33
-                    self.th = math.atan2(math.sin(self.th + self.w * dt), math.cos(self.th + self.w * dt))
-                    self.x += self.v * math.cos(self.th) * dt
-                    self.y += self.v * math.sin(self.th) * dt
+                    next_th = self.th + self.w * scale * dt
+                    self.th = math.atan2(math.sin(next_th), math.cos(next_th))
+                    self.x += self.v * scale * math.cos(self.th) * dt
+                    self.y += self.v * scale * math.sin(self.th) * dt
                     if not self.lidar_stalled:
                         self.emit(self.build_l_frame())
                     if tick_idx % 3 == 0:
-                        step_l = (self.v - 0.08 * self.w) * 1.0
-                        step_r = (self.v + 0.08 * self.w) * 1.0
+                        step_l = (self.v - 0.08 * self.w) * scale
+                        step_r = (self.v + 0.08 * self.w) * scale
                         self.emit_amr(step_l, step_r)
                 else:
                     if tick_idx % 3 == 0:

@@ -418,16 +418,18 @@ static void drive_sample(uint32_t now)
         nav_v_ramp = cmd.v;
     }
 
-    cmd = amr_navigation_feedback_step(cmd, dth / dt, dt, &nav_yaw_trim);
-    /* Keep mission.last_cmd as the pure planner command (pre-motor-trim):
-     * straight-line wheel-bias trim (~-0.50 rad/s at 0.60 m/s) must NOT
-     * overwrite mission.last_cmd.w and falsely trip mission.c's turning guard. */
     {
-        float left = cmd.v - cmd.w * AMR_WHEEL_BASE_M * 0.5f;
-        float right = cmd.v + cmd.w * AMR_WHEEL_BASE_M * 0.5f;
-        float cap = AMR_MAX_WHEEL_MPS * amr_knob_scale();
-        left = amr_clampf(left, -cap, cap);
-        right = amr_clampf(right, -cap, cap);
+        float gain = amr_knob_scale();
+        float cap = AMR_MAX_WHEEL_MPS * gain;
+        float left, right;
+
+        /* Scale the yaw reference too, so feedback tracks the reduced speed. */
+        cmd.v *= gain;
+        cmd.w *= gain;
+        cmd = amr_navigation_feedback_step(cmd, dth / dt, dt, &nav_yaw_trim);
+        /* mission.last_cmd stays the planner command, before ramp, gain and trim. */
+        left = amr_clampf(cmd.v - cmd.w * AMR_WHEEL_BASE_M * 0.5f, -cap, cap);
+        right = amr_clampf(cmd.v + cmd.w * AMR_WHEEL_BASE_M * 0.5f, -cap, cap);
         amr_motor_set_dt(left, right, dl / dt, dr / dt, dt);
     }
 }
@@ -857,7 +859,7 @@ static void report(void)
                    "glo=%d gd=%u "
                    "scan=%lu "
                    "cmd=%.2f,%.2f imu=%lu/%lu gz=%.1f gpk=%.1f bad=%lu lid=%lu/%lu/%lu gaps=%lu flt=%lu rty=%lu "
-                   "fs=0x%02x knob=%u/%u es=%d e1=%d hz=%lu oz=%lu iz=%lu sk=%lu mp=%lu rb=%lu "
+                   "fs=0x%02x knob=%u/%u/%u es=%d e1=%d hz=%lu oz=%lu iz=%lu sk=%lu mp=%lu rb=%lu "
                    "wd=%.3f,%.3f rst=%s et=%.1f rt=%.1f\r\n",
                    amr_state_name(mission.state), started ? 1 : 0,
                    pose.x, pose.y, pose.theta, mission.icp.valid ? 1 : 0,
@@ -875,7 +877,7 @@ static void report(void)
                    (unsigned long)amr_lidar_stats.gaps,
                    (unsigned long)amr_lidar_stats.faults,
                    (unsigned long)amr_lidar_stats.restarts,
-                   faults, amr_knob_raw(), amr_knob_permille(),
+                   faults, amr_knob_raw(), amr_knob_permille(), (unsigned)amr_knob_enabled(),
                    amr_estop_latched() ? 1 : 0, amr_estop_ext_present() ? 1 : 0,
                    (unsigned long)(dbg_loops - dbg_loops_last),
                    (unsigned long)dbg_oled_ms, (unsigned long)dbg_int_ms,

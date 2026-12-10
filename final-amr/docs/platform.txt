@@ -18,10 +18,11 @@ EBU6470U final-amr 平台层说明（电位器 / 急停 / IWDG / 故障上报）
      采样周期：block2-motor-control/App/Inc/app_config.h:13（APP_ADC_INTERVAL_MS=10）
 
 2. 本工程实现
-   - 20 ms 轮询一次，8 点滑动平均，死区 20‰，与 block2 的算法一致
+   - 20 ms 轮询一次，按 1/8 新样本加权滤波，死区 20‰
    - 默认关闭（上电 scale=1.0），命令 K 切换；关闭时轮速上限不受影响
-   - 开启后轮速上限按 cap = AMR_MAX_WHEEL_MPS * amr_knob_scale() 缩放，
-     只在 control_step() 的轮速限幅处生效；mission 内部的规划速度不变
+   - 开启后，同时缩放实际控制的线速度和角速度参考，再做偏航反馈与双轮闭环。
+     轮速上限为 AMR_MAX_WHEEL_MPS * amr_knob_scale()，规划速度保持原值。
+   - 开启时若 ADC 读数尚未就绪或转换超时，轮速比例为 0；超时仍上报 KNOB 故障。
    - 台架指令 F（定距直行）与 C（四象限脉冲）不经过旋钮，
      标定必须在固定速度下做，否则距离与计数不可比
 
@@ -31,8 +32,7 @@ EBU6470U final-amr 平台层说明（电位器 / 急停 / IWDG / 故障上报）
    （block4-rtos-navigation/wiring.md:5-15）没有 PA0 条目。
 
 4. 待验证（必须实测后才可写进结论）
-   - 发 K，转旋钮，看遥测 knob= 的 raw 是否在 0..4095 之间连续变化：
-     变化 = 旋钮已接；不动 = 未接或接错，保持 K off
+   - 停车时先转旋钮检查 ADC 变化，再发 K 启用。实车两档对比方法见 final-amr/README.md。
    - block2-motor-control/README.md:36 只记录了当时实车“速度可以随旋钮改变”，
      不能证明这台车现在仍接旋钮
 
@@ -105,8 +105,8 @@ EBU6470U final-amr 平台层说明（电位器 / 急停 / IWDG / 故障上报）
 2. 遥测（每秒一行，新增字段追加在原行尾）
    AMR st=TO_EXIT run=1 pose=1.05,1.75,0.02 icp=1 map=214 path=9 scan=24811
        cmd=0.38,0.05 imu=1234/0 lid=482910/412/0 gaps=0 flt=0 rty=0
-       fs=0x00 knob=4095/1000 es=0 e1=1 rst=por
-   fs=0x%02x 故障位图，knob=<raw>/<permille>，es=急停锁存，e1=PA1 通道可用，rst=复位原因
+       fs=0x00 knob=2048/500/1 es=0 e1=1 rst=por
+   fs=0x%02x 故障位图，knob=<raw>/<permille>/<enabled>，es=急停锁存，e1=PA1 通道可用，rst=复位原因
 
 3. 位图变化时额外打印一行
    FAULT fs=0x02 was=0x00 es=none
