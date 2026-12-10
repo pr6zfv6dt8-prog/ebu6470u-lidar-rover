@@ -23,11 +23,10 @@ typedef enum {
     AMR_BT_CAL,
     AMR_BT_PULSE,
     AMR_BT_LIDAR_RESTORE,
+    AMR_BT_KNOB,
+    AMR_BT_KNOB_BENCH,
     AMR_BT_DUMP,
-    AMR_BT_MAPBT,
-    AMR_BT_QPUSH,
-    AMR_BT_QCLEAR,
-    AMR_BT_QRUN
+    AMR_BT_MAPBT
 } AmrBtCommand;
 
 void amr_bt_init(void);

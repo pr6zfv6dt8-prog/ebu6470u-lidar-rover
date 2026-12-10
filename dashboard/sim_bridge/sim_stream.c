@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "amr_board.h"
 #include "mission.h"
 #include "sim.h"
 
@@ -29,6 +30,7 @@ static bool g_initialized = false;
 static bool g_running = false;
 static bool g_lidar_cut;
 static bool g_lidar_stop;
+static unsigned g_knob_permille = 1000u;
 static int g_step_count = 0;
 static float g_left_dist = 0.0f;
 static float g_right_dist = 0.0f;
@@ -242,7 +244,16 @@ static void step_once(void)
 
         amr_mission_set_odom(&g_mission, &g_odom);
         cmd = amr_mission_step(&g_mission, scan, STREAM_RAYS, dt);
-        sim_robot_step(&g_robot, cmd.v, cmd.w, dt);
+        if (g_knob_permille < 1000u) {
+            float half_track = AMR_WHEEL_BASE_M * 0.5f;
+            float gain = (float)g_knob_permille / 1000.0f;
+            float cap = AMR_MAX_WHEEL_MPS * gain;
+            float left = amr_clampf((cmd.v - cmd.w * half_track) * gain, -cap, cap);
+            float right = amr_clampf((cmd.v + cmd.w * half_track) * gain, -cap, cap);
+            sim_robot_step(&g_robot, (left + right) * 0.5f, (right - left) / AMR_WHEEL_BASE_M, dt);
+        } else {
+            sim_robot_step(&g_robot, cmd.v, cmd.w, dt);
+        }
 
         float wl = (g_robot.v - g_robot.w * 0.08f) * dt;
         float wr = (g_robot.v + g_robot.w * 0.08f) * dt;
@@ -341,6 +352,11 @@ int main(void)
             printf("{\"type\":\"ack\",\"msg\":\"BT: LIDAR ON\"}\n");
             fflush(stdout);
             step_once();
+        } else if (strcmp(cmd, "KNOB") == 0) {
+            unsigned permille;
+            if (sscanf(line + 4, "%u", &permille) == 1 && permille <= 1000u) {
+                g_knob_permille = permille;
+            }
         } else if (strcmp(cmd, "TOGGLE_WALL") == 0) {
             char kind[8] = {0};
             int wx = 0, wy = 0;

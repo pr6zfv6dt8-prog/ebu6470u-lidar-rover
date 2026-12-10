@@ -97,16 +97,35 @@ def main() -> None:
 
                 running_frames = 0
                 handshake_running = False
+                moving = False
                 t0 = time.time()
-                while time.time() - t0 < 5.0 and running_frames < 10:
+                while time.time() - t0 < 5.0 and (running_frames < 10 or not moving):
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 2.0))
                     if msg["type"] == "handshake" and msg.get("stage") == "running":
                         handshake_running = True
                     elif msg["type"] == "frame" and msg.get("run") == 1:
                         assert len(msg.get("rays", [])) == 72
                         running_frames += 1
+                        moving |= max(map(abs, msg['wheel_meas'])) > 0.05
 
                 assert handshake_running and running_frames >= 10, (handshake_running, running_frames)
+
+                assert moving, 'C-Sim wheels did not move before the knob test'
+                # The zero setting must stop the simulated wheels, including the physical model.
+                await ws.send(json.dumps({"action": "sim_set_knob", "raw": 0, "enabled": True}))
+                stop_deadline = time.monotonic() + 3.0
+                while time.monotonic() < stop_deadline:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), 2.0))
+                    if (
+                        msg.get("source") == "sim" and msg.get("run") == 1
+                        and msg.get("knob_enabled") is True and msg.get("knob_permille") == 0
+                        and max(map(abs, msg["cmd"])) > 0.05
+                        and msg.get("wheel_target") == msg.get("wheel_meas") == [0.0, 0.0]
+                    ):
+                        break
+                else:
+                    raise AssertionError("C-Sim wheels did not stop with the knob at zero")
+                await ws.send(json.dumps({"action": "sim_set_knob", "raw": 4095, "enabled": False}))
 
                 await ws.send(json.dumps({"action": "compute_reference", "seed": 1, "sx": 0.35, "sy": 0.35, "gx": 3.15, "gy": 3.15}))
                 got_ref = False
@@ -193,9 +212,84 @@ def main() -> None:
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 2.0))
                     if msg.get("type") == "knob_state" and msg.get("enabled") is True:
                         got_knob_evt = True
-                    elif msg.get("type") == "frame" and msg.get("knob_raw") == 2048 and 495 <= int(msg.get("knob_permille", 0)) <= 505:
+                    elif (
+                        msg.get("source") == "live" and msg.get("knob_enabled") is True
+                        and msg.get("knob_raw") == 2048 and msg.get("knob_permille") == 500
+                    ):
                         got_knob_frame = True
                 assert got_knob_evt and got_knob_frame, (got_knob_evt, got_knob_frame)
+
+                async def wait_message(predicate):
+                    async with asyncio.timeout(4.0):
+                        while True:
+                            frame = json.loads(await ws.recv())
+                            if predicate(frame):
+                                return frame
+
+                async def raw(cmd):
+                    await ws.send(json.dumps({"action": "raw_cmd", "cmd": cmd}))
+
+                async def bench_frame(duty):
+                    return await wait_message(lambda frame: frame.get("type") == "frame"
+                                              and frame.get("bench_duty") == duty)
+
+                async def terminal(line):
+                    await wait_message(lambda msg: msg.get("type") == "terminal"
+                                       and msg.get("line") == line)
+
+                await raw("Y1")
+                await terminal("BT: BENCH REFUSED")
+                await raw("KNOB 0")
+                await raw("Y1")
+                idle = await bench_frame(0)
+                assert idle["run"] == 0 and idle["wheel_meas"] == [0, 0], idle
+                await raw("Y2")
+                await raw("G")
+                await terminal("BT: BENCH LOCK")
+                await raw("KNOB 1024")
+                slow = await bench_frame(325)
+                await raw("Y2")
+                await raw("KNOB 3072")
+                fast = await bench_frame(475)
+                assert fast["pose"] == slow["pose"] == idle["pose"], fast
+                assert fast["run"] == slow["run"] == 0, fast
+                assert all(hi > lo > 0 for lo, hi in zip(slow["wheel_meas"], fast["wheel_meas"])), (slow, fast)
+                await raw("KNOB 0")
+                await bench_frame(0)
+                await raw("KNOB 3072")
+                await bench_frame(475)
+                # Let the heartbeat expire while the knob remains high.
+                stopped = await bench_frame(-1)
+                assert stopped["wheel_meas"] == [0, 0] and stopped["run"] == 0, stopped
+                await raw("Y2")
+                await bench_frame(-1)
+                await raw("KNOB 0")
+                await raw("Y1")
+                await bench_frame(0)
+                await raw("Y0")
+                await bench_frame(-1)
+
+                # LiDAR emergency stop has priority even during raised-wheel motion.
+                await raw("Y1")
+                await bench_frame(0)
+                await raw("KNOB 2048")
+                moving = await bench_frame(400)
+                assert all(v > 0 for v in moving["wheel_meas"]), moving
+                lidar_packet = await wait_message(lambda m: m.get("type") == "lidar36")
+                assert len(lidar_packet["raw"]) == 74 and lidar_packet["ts"], lidar_packet
+                await ws.send(json.dumps({"action": "set_lidar_demo", "cut": True}))
+                stopped_fault = await wait_message(lambda m: m.get("type") == "frame"
+                    and m.get("lidar_cut") == 1 and m.get("bench_duty") == -1)
+                assert stopped_fault["fs"] == 5 and stopped_fault["run"] == 0, stopped_fault
+                assert stopped_fault["wheel_meas"] == [0.0, 0.0], stopped_fault
+                assert stopped_fault["knob_enabled"] is False, stopped_fault
+                await raw("KNOB 0")
+                await raw("Y1")
+                await terminal("BT: BENCH REFUSED")
+                await ws.send(json.dumps({"action": "set_lidar_demo", "cut": False}))
+                await terminal("BT: LIDAR ON")
+                await raw("X")
+                await terminal("BT: STOP, cleared")
 
                 # Verify fault-stop sequence (`FAULT 0x04` -> fault_event + fs=0x04 + run=0 + wheel_meas=0)
                 await ws.send(json.dumps({"action": "raw_cmd", "cmd": "FAULT 0x04"}))

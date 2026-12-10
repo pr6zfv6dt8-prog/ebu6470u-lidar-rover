@@ -92,6 +92,7 @@ def ensure_sim_binary() -> Path:
     global _CACHED_SIM_EXE, _CACHED_SIM_MTIME
     watched = [
         SIM_SRC,
+        REPO_ROOT / "final-amr/firmware/App/Inc/amr_board.h",
         REPO_ROOT / "final-amr/firmware/App/Src/mission.c",
         REPO_ROOT / "final-amr/firmware/App/Src/astar.c",
         REPO_ROOT / "final-amr/firmware/App/Src/ogm.c",
@@ -141,6 +142,12 @@ def ensure_sim_binary() -> Path:
         raise
 
 
+def estimate_wheel_targets(v: float, w: float, gain: float) -> tuple[float, float]:
+    left = max(-0.74, min(0.74, v - 0.080 * w))
+    right = max(-0.74, min(0.74, v + 0.080 * w))
+    return round(left * gain, 3), round(right * gain, 3)
+
+
 def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
     if not line.startswith("AMR "):
         return None
@@ -161,6 +168,7 @@ def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
         fs_val = int(kv.get("fs", "0x00"), 16)
         knob_raw = int(knob_parts[0]) if len(knob_parts) > 0 and knob_parts[0] else 0
         knob_permille = int(knob_parts[1]) if len(knob_parts) > 1 and knob_parts[1] else 1000
+        knob_state = knob_parts[2] if len(knob_parts) > 2 else None
     except ValueError:
         return None
 
@@ -193,8 +201,10 @@ def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
         "fs_hex": f"0x{fs_val:02x}",
         "knob_raw": knob_raw,
         "knob_permille": knob_permille,
+        "knob_enabled": knob_state == "1" if knob_state in ("0", "1") else None,
         "estop": int(kv.get("es", "0")),
         "lidar_cut": None if "lf" not in kv else int(kv["lf"]),
+        "bench_duty": int(kv["bs"]) if "bs" in kv else None,
         "hz": int(kv.get("hz", "0")),
         "iz_ms": int(kv.get("iz", "0")),
         "oz_ms": int(kv.get("oz", "0")),
@@ -293,6 +303,9 @@ class RoverHub:
         self.sim_proc: Optional[subprocess.Popen] = None
         self.sim_lock = asyncio.Lock()
         self.sim_speed: float = 1.0
+        self.sim_knob_enabled = False
+        self.sim_knob_raw = 4095
+        self.sim_knob_permille = 1000
         self.sim_seed: int = 1
         self.sim_running: bool = False
         self.sim_maze_cache: Optional[Dict[str, Any]] = None
@@ -374,24 +387,28 @@ class RoverHub:
     # ------------------- C Simulator Management -------------------
 
     async def ensure_sim_started(self) -> None:
-        if self.sim_proc is not None and self.sim_proc.poll() is None:
-            return
-        exe = await asyncio.to_thread(ensure_sim_binary)
-        proc = subprocess.Popen(
-            [str(exe)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-            cwd=str(REPO_ROOT),
-        )
-        self.sim_proc = proc
-        threading.Thread(target=self._sim_stdout_worker, args=(proc,), daemon=True).start()
-        for _ in range(40):
-            if self.sim_maze_cache and self.sim_map_cache and self.latest_frame:
-                break
-            await asyncio.sleep(0.02)
+        async with self.sim_lock:
+            if self.sim_proc is not None and self.sim_proc.poll() is None:
+                return
+            exe = await asyncio.to_thread(ensure_sim_binary)
+            proc = subprocess.Popen(
+                [str(exe)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                cwd=str(REPO_ROOT),
+            )
+            self.sim_proc = proc
+            if self.sim_knob_enabled and proc.stdin is not None:
+                proc.stdin.write(f"KNOB {self.sim_knob_permille}\n")
+                proc.stdin.flush()
+            threading.Thread(target=self._sim_stdout_worker, args=(proc,), daemon=True).start()
+            for _ in range(40):
+                if self.sim_maze_cache and self.sim_map_cache and self.latest_frame:
+                    break
+                await asyncio.sleep(0.02)
 
     def _sim_stdout_worker(self, proc: subprocess.Popen) -> None:
         assert proc.stdout is not None
@@ -408,8 +425,8 @@ class RoverHub:
 
     async def _send_sim_cmd(self, cmd: str, expected_lines: int = 1) -> None:
         del expected_lines
+        await self.ensure_sim_started()
         async with self.sim_lock:
-            await self.ensure_sim_started()
             if not self.sim_proc or not self.sim_proc.stdin:
                 return
             try:
@@ -460,15 +477,13 @@ class RoverHub:
             msg["fs"] = self.sim_fault_latched | (0x05 if msg.get("estop") else 0)
             msg["fs_hex"] = f"0x{msg['fs']:02x}"
             msg["rst"] = "sim"
-            msg["knob_raw"] = self.knob_raw if self.knob_enabled else 4095
-            msg["knob_permille"] = self.knob_permille if self.knob_enabled else 1000
-            msg["knob_enabled"] = self.knob_enabled
+            msg["knob_raw"] = self.sim_knob_raw
+            msg["knob_permille"] = self.sim_knob_permille
+            msg["knob_enabled"] = self.sim_knob_enabled
             cv, cw = msg.get("cmd", [0.0, 0.0])
-            scale = (msg["knob_permille"] / 1000.0) if self.knob_enabled else 1.0
-            cap = 0.74 * scale
+            scale = (self.sim_knob_permille / 1000.0) if self.sim_knob_enabled else 1.0
             if msg.get("run") == 1 and self.sim_fault_latched == 0:
-                wl_t = max(-cap, min(cap, cv - 0.080 * cw))
-                wr_t = max(-cap, min(cap, cv + 0.080 * cw))
+                wl_t, wr_t = estimate_wheel_targets(cv, cw, scale)
             else:
                 wl_t, wr_t = 0.0, 0.0
             cur_wd = msg.get("wd", [0.0, 0.0])
@@ -840,7 +855,7 @@ class RoverHub:
         # 1) High-rate 36-beam compressed LiDAR frame `L <72 hex>`
         l_rays = parse_l_frame(stripped)
         if l_rays is not None:
-            evt = {"type": "lidar36", "rays": l_rays}
+            evt = {"type": "lidar36", "rays": l_rays, "raw": stripped, "ts": time.strftime("%H:%M:%S")}
             if self.mode == "live":
                 await self.broadcast(evt, record=True)
                 if self.latest_frame and "pose" in self.latest_frame:
@@ -989,6 +1004,8 @@ class RoverHub:
                 await self.broadcast({"type": "telemetry_silence", "silence_s": 0.0})
             self.knob_raw = amr["knob_raw"]
             self.knob_permille = amr["knob_permille"]
+            if amr["knob_enabled"] is not None:
+                self.knob_enabled = amr["knob_enabled"]
             # Authoritative STM32 time step from 100 Hz IMU counter (immune to BT burst jitter)
             dt_hw = 1.0
             if self.last_amr_imu_samples is not None:
@@ -1006,10 +1023,14 @@ class RoverHub:
             wr_meas = round(amr["wd_delta"][1] / dt_hw, 3)
             cv, cw = amr["cmd"]
             scale = (self.knob_permille / 1000.0) if self.knob_enabled else 1.0
-            cap = 0.74 * scale
             if amr["run"] == 1 and amr["fs"] == 0 and amr["estop"] == 0:
-                wl_tgt = round(max(-cap, min(cap, cv - 0.080 * cw)), 3)
-                wr_tgt = round(max(-cap, min(cap, cv + 0.080 * cw)), 3)
+                if amr["knob_enabled"] is None:
+                    # Archived firmware clipped each wheel at the reduced cap.
+                    cap = 0.74 * scale
+                    wl_tgt = round(max(-cap, min(cap, cv - 0.080 * cw)), 3)
+                    wr_tgt = round(max(-cap, min(cap, cv + 0.080 * cw)), 3)
+                else:
+                    wl_tgt, wr_tgt = estimate_wheel_targets(cv, cw, scale)
             else:
                 wl_tgt, wr_tgt = 0.0, 0.0
 
@@ -1042,6 +1063,7 @@ class RoverHub:
                 "gd": amr["gd"],
                 "scan_pts": amr["scan_pts"],
                 "lid_scans": amr["lid_scans"],
+                "lid_bytes": amr["lid_bytes"],
                 "imu_samples": amr["imu_samples"],
                 "imu_errors": amr["imu_errors"],
                 "fs": amr["fs"],
@@ -1051,6 +1073,7 @@ class RoverHub:
                 "knob_enabled": self.knob_enabled,
                 "estop": amr["estop"],
                 "lidar_cut": amr["lidar_cut"],
+                "bench_duty": amr["bench_duty"],
                 "rst": amr["rst"],
                 "exit_time_s": amr["exit_time_s"],
                 "return_time_s": amr["return_time_s"],
@@ -1795,7 +1818,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
             elif action == "raw_cmd":
                 cmd_str = str(msg.get("cmd", "")).strip()
-                if cmd_str:
+                if cmd_str == "Y2" and hub.mode == "live":
+                    hub._write_serial_raw(cmd_str)
+                elif cmd_str:
                     await hub.broadcast({"type": "terminal", "dir": "tx", "line": cmd_str})
                     if hub.mode == "live":
                         hub._write_serial_raw(cmd_str)
@@ -1805,18 +1830,20 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                         elif cmd_str == "G":
                             await hub._send_sim_cmd("GO")
                         elif cmd_str.upper() == "K":
-                            hub.knob_enabled = not hub.knob_enabled
-                            if hub.knob_raw == 0:
-                                hub.knob_raw = 2867
-                                hub.knob_permille = 700
-                            line_ack = f"BT: KNOB {'on' if hub.knob_enabled else 'off'} raw={hub.knob_raw} permille={hub.knob_permille}"
+                            hub.sim_knob_enabled = not hub.sim_knob_enabled
+                            permille = hub.sim_knob_permille if hub.sim_knob_enabled else 1000
+                            await hub._send_sim_cmd(f"KNOB {permille}")
+                            line_ack = (
+                                f"BT: KNOB {'on' if hub.sim_knob_enabled else 'off'} "
+                                f"raw={hub.sim_knob_raw} permille={hub.sim_knob_permille}"
+                            )
                             await hub.broadcast({"type": "terminal", "dir": "rx", "line": line_ack})
                             await hub.broadcast(
                                 {
                                     "type": "knob_state",
-                                    "enabled": hub.knob_enabled,
-                                    "raw": hub.knob_raw,
-                                    "permille": hub.knob_permille,
+                                    "enabled": hub.sim_knob_enabled,
+                                    "raw": hub.sim_knob_raw,
+                                    "permille": hub.sim_knob_permille,
                                 }
                             )
                         elif cmd_str.upper() in ("B", "D"):
@@ -1830,17 +1857,19 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             elif action == "sim_set_knob":
                 if hub.mode == "sim":
                     raw_v = max(0, min(4095, int(msg.get("raw", 4095))))
-                    hub.knob_raw = raw_v
+                    hub.sim_knob_raw = raw_v
                     scaled = ((raw_v * 1000) + 2047) // 4095
-                    hub.knob_permille = 0 if scaled <= 20 else scaled
+                    hub.sim_knob_permille = 0 if scaled <= 20 else scaled
                     if "enabled" in msg:
-                        hub.knob_enabled = bool(msg["enabled"])
+                        hub.sim_knob_enabled = bool(msg["enabled"])
+                    permille = hub.sim_knob_permille if hub.sim_knob_enabled else 1000
+                    await hub._send_sim_cmd(f"KNOB {permille}")
                     await hub.broadcast(
                         {
                             "type": "knob_state",
-                            "enabled": hub.knob_enabled,
-                            "raw": hub.knob_raw,
-                            "permille": hub.knob_permille,
+                            "enabled": hub.sim_knob_enabled,
+                            "raw": hub.sim_knob_raw,
+                            "permille": hub.sim_knob_permille,
                         }
                     )
 

@@ -1,4 +1,5 @@
 #include "amr_board.h"
+#include "amr_knob.h"
 #include "amr_bt.h"
 #include "amr_config.h"
 #include "amr_i2c.h"
@@ -23,7 +24,10 @@ enum {
     DRIVE_MS = 10,
     CONTROL_MS = 20,
     REPORT_MS = 1000,
-    SCAN_BINS = 240
+    SCAN_BINS = 240,
+    KNOB_BENCH_HEARTBEAT_MS = 1200,
+    KNOB_BENCH_MIN_DUTY = 250,
+    KNOB_BENCH_MAX_DUTY = 550
 };
 
 static uint32_t dbg_loops;
@@ -113,10 +117,6 @@ static int dump_row = -1;
 static bool dump_mirror;
 #define BT_MAP_N (AMR_MAP_W / 2)
 static int bt_map_row = -1;
-#define PATH_MAX 8
-static float path_m[PATH_MAX];
-static float path_d[PATH_MAX];
-static int path_n;
 static bool navigation_paused;
 static AmrCmd nav_cmd;
 static float nav_yaw_trim;
@@ -125,6 +125,9 @@ static uint32_t drive_last_ms;
 static uint8_t oled_flush_left;
 static bool bench_active;
 static bool wheels_still = true;
+/* A nonnegative duty marks the dedicated, non-navigation demo. */
+static int knob_bench_duty = -1;
+static uint32_t knob_bench_seen_at;
 
 static void panic(const char *tag)
 {
@@ -359,6 +362,13 @@ static void drive_resync(void)
     nav_v_ramp = 0.0f;
 }
 
+static void knob_bench_stop(void)
+{
+    knob_bench_duty = -1;
+    amr_motor_hold();
+    amr_vcp_write("BT: BENCH OFF\r\n");
+}
+
 static void drive_sample(uint32_t now)
 {
     int32_t left_counts, right_counts;
@@ -377,6 +387,19 @@ static void drive_sample(uint32_t now)
     dr = (float)right_counts / AMR_RIGHT_COUNTS_PER_M;
     dbg_dl_sum += dl;
     dbg_dr_sum += dr;
+    if (knob_bench_duty >= 0) {
+        if (amr_estop_latched() || amr_knob_errors() ||
+            (uint32_t)(now - knob_bench_seen_at) >= KNOB_BENCH_HEARTBEAT_MS) {
+            knob_bench_stop();
+        } else {
+            int level = amr_knob_raw() <= 82u ? 0 : amr_knob_permille();
+            knob_bench_duty = level == 0 ? 0 : KNOB_BENCH_MIN_DUTY +
+                level * (KNOB_BENCH_MAX_DUTY - KNOB_BENCH_MIN_DUTY) / 1000;
+            amr_motor_raw(AMR_LEFT_MOTOR_SIGN * knob_bench_duty,
+                          AMR_RIGHT_MOTOR_SIGN * knob_bench_duty);
+        }
+        return;
+    }
     distance = 0.5f * (dl + dr);
     rel = amr_wrap_pi(imu_theta - theta_ref);
     dth = amr_wrap_pi(rel - theta_prev);
@@ -418,16 +441,18 @@ static void drive_sample(uint32_t now)
         nav_v_ramp = cmd.v;
     }
 
-    cmd = amr_navigation_feedback_step(cmd, dth / dt, dt, &nav_yaw_trim);
-    /* Keep mission.last_cmd as the pure planner command (pre-motor-trim):
-     * straight-line wheel-bias trim (~-0.50 rad/s at 0.60 m/s) must NOT
-     * overwrite mission.last_cmd.w and falsely trip mission.c's turning guard. */
     {
-        float left = cmd.v - cmd.w * AMR_WHEEL_BASE_M * 0.5f;
-        float right = cmd.v + cmd.w * AMR_WHEEL_BASE_M * 0.5f;
-        float cap = AMR_MAX_WHEEL_MPS;
-        left = amr_clampf(left, -cap, cap);
-        right = amr_clampf(right, -cap, cap);
+        float gain = amr_knob_scale();
+        float cap = AMR_MAX_WHEEL_MPS * gain;
+        float left, right;
+
+        /* Scale the yaw reference too, so feedback tracks the reduced speed. */
+        cmd.v *= gain;
+        cmd.w *= gain;
+        cmd = amr_navigation_feedback_step(cmd, dth / dt, dt, &nav_yaw_trim);
+        /* mission.last_cmd stays the planner command, before ramp, gain and trim. */
+        left = amr_clampf(cmd.v - cmd.w * AMR_WHEEL_BASE_M * 0.5f, -cap, cap);
+        right = amr_clampf(cmd.v + cmd.w * AMR_WHEEL_BASE_M * 0.5f, -cap, cap);
         amr_motor_set_dt(left, right, dl / dt, dr / dt, dt);
     }
 }
@@ -437,11 +462,14 @@ static void service_stop(uint32_t now)
     bool cut_requested = amr_bt_take_lidar_cut();
 
     amr_safety_step(now);
-    if (cut_requested || (started && mission.state != AMR_STATE_DONE &&
-                          mission.state != AMR_STATE_FAULT && !recent_sweep(now))) {
+    bool driving = started && mission.state != AMR_STATE_DONE && mission.state != AMR_STATE_FAULT;
+
+    if (cut_requested || ((driving || knob_bench_duty >= 0) && !recent_sweep(now))) {
         amr_estop_lidar(cut_requested);
     }
     if (amr_estop_latched()) {
+        if (knob_bench_duty >= 0) knob_bench_stop();
+        amr_knob_set_enabled(false);
         started = false;
         nav_cmd = (AmrCmd){ 0.0f, 0.0f };
         mission.last_cmd = nav_cmd;
@@ -553,7 +581,9 @@ static void control_step(float dt)
     bool button = amr_button_down();
     AmrCmd cmd;
 
-    if (amr_estop_latched()) {
+    /* Stop before planning again if a navigation sensor has gone offline. */
+    if (amr_estop_latched() ||
+        (started && (amr_fault_bits() & (AMR_FAULT_IMU | AMR_FAULT_LIDAR)) != 0u)) {
         started = false;
         previous_button = button;
         nav_cmd = (AmrCmd){ 0.0f, 0.0f };
@@ -562,14 +592,9 @@ static void control_step(float dt)
         amr_mission_set_odom(&mission, &odom_pose);
         return;
     }
-    /* Stop before planning again if a navigation sensor has gone offline. */
-    if (started && (amr_fault_bits() & (AMR_FAULT_IMU | AMR_FAULT_LIDAR)) != 0u) {
-        started = false;
+    if (knob_bench_duty >= 0) {
+        if (button) knob_bench_stop();
         previous_button = button;
-        nav_cmd = (AmrCmd){ 0.0f, 0.0f };
-        nav_yaw_trim = 0.0f;
-        amr_motor_hold();
-        amr_mission_set_odom(&mission, &odom_pose);
         return;
     }
     if (button && !previous_button && (started || recent_sweep(HAL_GetTick()))) {
@@ -758,44 +783,20 @@ static void bench_course(float metres, float degrees)
 
 static void bench_view(void)
 {
-    AmrScanPoint scan[AMR_SCAN_MAX];
-    int count, i, s, b;
-    float front = 3.9f, left = 3.9f, right = 3.9f;
-    float nearest = 9.9f, near_deg = 0.0f;
-    float sect[12];
+    const AmrClearance *scan = recent_sweep(HAL_GetTick());
 
-    for (s = 0; s < 12; ++s) sect[s] = 9.9f;
-    for (i = 0; i < 40; ++i) {
-        amr_lidar_poll(lidar_point, NULL);
-        amr_wdg_kick();
-        HAL_Delay(10);
+    if (!scan) {
+        amr_vcp_write("VIEW no fresh scan\r\n");
+        return;
     }
-    count = take_scan(scan);
-    for (i = 0; i < count; ++i) {
-        float a = amr_wrap_pi(scan[i].angle_rad);
-        float r = scan[i].range_m;
-        float deg = a * 57.2958f;
-
-        b = (int)((deg + 180.0f) / 30.0f);
-        if (b < 0) b = 0;
-        if (b > 11) b = 11;
-        if (r < sect[b]) sect[b] = r;
-        if (r < nearest) {
-            nearest = r;
-            near_deg = deg;
-        }
-        if (r <= 0.01f || r >= 3.9f) continue;
-        if (amr_absf(a) < 0.35f && r < front) front = r;
-        if (a > 0.40f && a < 1.50f && r < left) left = r;
-        if (a < -0.40f && a > -1.50f && r < right) right = r;
-    }
-    amr_vcp_printf("VIEW n=%d front=%.2f left=%.2f right=%.2f near=%.2f@%.0f\r\n",
-                   count, front, left, right, nearest, near_deg);
     amr_vcp_write("VIEW2");
-    for (s = 0; s < 12; ++s) amr_vcp_printf(" %.2f", sect[s]);
+    for (int i = 0; i < AMR_CLEARANCE_SECTORS; i += 2) {
+        float range = scan->sectors[i];
+        keep_closer(&range, scan->sectors[i + 1]);
+        amr_vcp_printf(" %.2f", range > 0.0f ? range : 9.9f);
+    }
     amr_vcp_write("\r\n");
-    amr_vcp_printf("FWD clear=%u below_min=%lu\r\n",
-                   (unsigned)(recent_sweep(HAL_GetTick()) && forward_clear()),
+    amr_vcp_printf("FWD clear=%u below_min=%lu\r\n", (unsigned)forward_clear(),
                    (unsigned long)front_below_min_count);
 }
 
@@ -885,7 +886,7 @@ static void report(void)
                    "glo=%d gd=%u "
                    "scan=%lu "
                    "cmd=%.2f,%.2f imu=%lu/%lu gz=%.1f gpk=%.1f bad=%lu lid=%lu/%lu/%lu gaps=%lu flt=%lu rty=%lu "
-                   "fs=0x%02x es=%d e1=%d lf=%d hz=%lu oz=%lu iz=%lu sk=%lu mp=%lu rb=%lu "
+                   "fs=0x%02x knob=%u/%u/%u bs=%d es=%d e1=%d lf=%d hz=%lu oz=%lu iz=%lu sk=%lu mp=%lu rb=%lu "
                    "wd=%.3f,%.3f rst=%s et=%.1f rt=%.1f\r\n",
                    amr_state_name(mission.state), started ? 1 : 0,
                    pose.x, pose.y, pose.theta, mission.icp.valid ? 1 : 0,
@@ -903,7 +904,8 @@ static void report(void)
                    (unsigned long)amr_lidar_stats.gaps,
                    (unsigned long)amr_lidar_stats.faults,
                    (unsigned long)amr_lidar_stats.restarts,
-                   faults,
+                   faults, amr_knob_raw(), amr_knob_permille(), (unsigned)amr_knob_enabled(),
+                   knob_bench_duty,
                    amr_estop_latched() ? 1 : 0, amr_estop_ext_present() ? 1 : 0,
                    lidar_cut ? 1 : 0,
                    (unsigned long)(dbg_loops - dbg_loops_last),
@@ -993,6 +995,7 @@ int main(void)
     amr_bt_init();
     amr_cmd_init_vcp();
     (void)amr_oled_init();
+    amr_knob_init();
     amr_safety_init();
 
     mission_restart(START_X, START_Y, 0.0f, goal_x, goal_y);
@@ -1015,6 +1018,7 @@ int main(void)
         uint32_t now = HAL_GetTick();
         float cx = 0.0f, cy = 0.0f, cz = 0.0f;
 
+        amr_knob_step(now);
         service_sensors(now);
 
         if ((uint32_t)imu_samples != imu_seen_samples) {
@@ -1029,7 +1033,32 @@ int main(void)
                           !lidar_cut && (uint32_t)(now - lidar_alive_at) < 3000u,
                           mission.state == AMR_STATE_FAULT);
 
-        switch (amr_bt_poll(&cx, &cy, &cz)) {
+        AmrBtCommand command = amr_bt_poll(&cx, &cy, &cz);
+
+        if (knob_bench_duty >= 0 && command != AMR_BT_NONE &&
+            command != AMR_BT_STOP && command != AMR_BT_KNOB_BENCH) {
+            amr_vcp_write("BT: BENCH LOCK\r\n");
+            command = AMR_BT_NONE;
+        }
+        switch (command) {
+        case AMR_BT_KNOB_BENCH:
+            if (cx == 0.0f && knob_bench_duty >= 0) {
+                knob_bench_stop();
+            } else if (cx == 2.0f && knob_bench_duty >= 0) {
+                knob_bench_seen_at = now;
+            } else if (cx == 1.0f && knob_bench_duty < 0) {
+                if (!started && !amr_estop_latched() && wheels_still && recent_sweep(now) &&
+                    amr_knob_samples() && !amr_knob_errors() &&
+                    amr_knob_permille() == 0u && amr_knob_raw() <= 82u) {
+                    knob_bench_seen_at = now;
+                    knob_bench_duty = 0;
+                    amr_knob_set_enabled(false);
+                    amr_vcp_write("BT: BENCH ON\r\n");
+                } else {
+                    amr_vcp_write("BT: BENCH REFUSED\r\n");
+                }
+            }
+            break;
         case AMR_BT_GO:
             if (amr_estop_latched()) {
                 amr_vcp_write("ESTOP: X\r\n");
@@ -1043,6 +1072,8 @@ int main(void)
             amr_vcp_write("BT: GO\r\n");
             break;
         case AMR_BT_STOP:
+            if (knob_bench_duty >= 0) knob_bench_stop();
+            amr_knob_set_enabled(false);
             started = false;
             nav_cmd = (AmrCmd){ 0.0f, 0.0f };
             nav_yaw_trim = 0.0f;
@@ -1121,6 +1152,9 @@ int main(void)
             bench_duty((int)cx, (int)cy, 1200);
             drive_resync();
             break;
+        case AMR_BT_KNOB:
+            if (!started && !amr_estop_latched()) amr_knob_set_enabled(!amr_knob_enabled());
+            break;
         case AMR_BT_LIDAR_RESTORE:
             if (lidar_cut && amr_lidar_start()) lidar_cut = false;
             if (lidar_cut) amr_lidar_stop();
@@ -1141,44 +1175,6 @@ int main(void)
             amr_vcp_printf("MB %d x=%.2f y=%.2f th=%.1f res=%.2f\r\n", BT_MAP_N,
                            (double)odom_pose.x, (double)odom_pose.y,
                            (double)(odom_pose.theta * 57.2958f), (double)AMR_MAP_RES);
-            break;
-        case AMR_BT_QPUSH:
-            if (path_n < PATH_MAX) {
-                float metres = 0.0f;
-                float degrees = 0.0f;
-
-                if ((int)cy == 0) {
-                    metres = cx;
-                } else if ((int)cy == 1) {
-                    degrees = cx;
-                } else {
-                    degrees = -cx;
-                }
-                path_m[path_n] = metres;
-                path_d[path_n] = degrees;
-                ++path_n;
-                amr_vcp_printf("BT: Q%d m=%.2f d=%.0f\r\n", path_n, (double)metres,
-                               (double)degrees);
-            } else {
-                amr_vcp_printf("BT: Q full\r\n");
-            }
-            break;
-        case AMR_BT_QCLEAR:
-            path_n = 0;
-            amr_vcp_printf("BT: Q clear\r\n");
-            break;
-        case AMR_BT_QRUN:
-            amr_vcp_printf("BT: Q run n=%d\r\n", path_n);
-            bench_active = true;
-            for (int i = 0; i < path_n; ++i) {
-                if (amr_estop_latched()) break;
-                bench_course(path_m[i], path_d[i]);
-            }
-            bench_active = false;
-            amr_motor_hold();
-            drive_resync();
-            amr_vcp_printf("BT: Q done pose=%.2f,%.2f,%.1f\r\n", (double)odom_pose.x,
-                           (double)odom_pose.y, (double)(odom_pose.theta * 57.2958f));
             break;
         default:
             break;
@@ -1235,7 +1231,7 @@ int main(void)
 
         now = HAL_GetTick();
         service_sensors(now);
-        map_tick();
+        if (knob_bench_duty < 0) map_tick();
 
         if ((int32_t)(now - control_due) >= 0) {
             float dt = (now - last_control) / 1000.0f;

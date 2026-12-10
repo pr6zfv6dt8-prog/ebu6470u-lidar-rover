@@ -8,7 +8,8 @@ EBU6470U final-amr 平台层说明（急停 / IWDG / 故障上报）
    自主行驶时，最近一次有效整圈扫描满 400 ms 仍未更新，也会锁存停车。
    锁存上报 fs=0x05、es=1、run=0。演示断流期间 lf=1。
    发送 J 恢复雷达扫描，收到新扫描后发送 X 解除锁存，再手动启动新任务。
-   Rotation X3 调速及接线说明在 demo/rotation-x3 分支。
+   同一固件也支持 Rotation X3。K 默认关闭，架空模式需单独启动。
+   架空模式和导航互锁，雷达掉线、按键急停或心跳中断时停止电机。接线见 final-amr/README.md。
 
 二、急停（amr_safety.c / amr_safety.h）
 

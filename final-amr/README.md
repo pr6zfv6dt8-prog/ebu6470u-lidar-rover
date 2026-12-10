@@ -66,6 +66,8 @@ port (USART2, 115200), one command per line:
 | `C` | bench: four 400 ms pulses at ±600 permille, prints L+/L-/R+/R- encoder deltas |
 | `!` | Fault injection byte. Stop the motors, latch the stop and suspend LiDAR scanning. No line ending required. |
 | `J` | restart scanning after fault injection. Use `X` after fresh scans arrive, then explicitly start a new run. |
+| `K` | toggle Rotation X3 navigation speed scaling while stationary |
+| `Y1` / `Y2` / `Y0` | start, renew or stop the isolated raised-wheel demonstration |
 | `M` | toggle telemetry mirroring to the Bluetooth link |
 
 Telemetry line, once per second:
@@ -73,7 +75,7 @@ Telemetry line, once per second:
 ```
 AMR st=TO_EXIT run=1 pose=1.05,1.75,0.02 icp=1 map=214 path=9 scan=24811
     cmd=0.38,0.05 imu=1234/0 lid=482910/412/0 gaps=0 flt=0 rty=0
-    fs=0x00 es=0 e1=1 lf=0 rst=por
+    fs=0x00 knob=2048/500/0 bs=-1 es=0 e1=1 lf=0 rst=por
 ```
 
 `fs` is the fault bitmap, `es` the emergency-stop latch, `e1` whether the PA1
@@ -144,6 +146,60 @@ can log a run to CSV for the report.
 3. Flash with `UV4 -f final-amr/firmware/MDK-ARM/EBU6470U_AMR.uvprojx`.
 4. Put the robot on the start cell, send `S x y`, send `E x y`, then `GO`.
 
+### Rotation X3 wiring and demonstration
+
+Turn off the rover battery and unplug ST-LINK USB before connecting the module.
+Use the silk-screen labels on Rotation X3 and the NUCLEO-F446RE headers.
+
+| Rotation X3 | NUCLEO-F446RE |
+| --- | --- |
+| `OT1` | `A0 / PA0` (Arduino CN8 pin 1) |
+| `VCC` | `3V3` (Arduino CN6 pin 4 or Morpho CN7 pin 16) |
+| `GND` | Common `GND` (Arduino CN6 pin 6 or 7) |
+
+Only `OT1` is needed. Power X3 from 3.3 V to keep its analog output within the
+ADC range. With the rover stopped, connect the dashboard in Live mode, open
+panel 4 in the product showcase, and turn X3 through its range. Allow the next
+telemetry frame to arrive and confirm the ADC reading changes. If the reading
+stays fixed, check the wiring and measure OT1 relative to GND before enabling
+speed scaling.
+
+Set X3 to roughly 40% in the dashboard, then click the `K` toggle once and
+confirm ON. Repeat the same clear straight route with the knob set to 40% and
+70%, setting each value while stopped. Send `S`, `E`, and `G` in order for
+both runs. Record the filtered knob percentage and the **measured** left and
+right encoder wheel speeds on the steady section. Use `X` to stop. The knob's
+zero setting commands zero speed while the mission remains active.
+
+At 100% or with `K` off, navigation uses the original speed profile. A power cycle,
+stop command, latched emergency stop or entry to raised-wheel mode disables `K`. The
+maximum wheel target is 0.74 m/s times the knob gain while enabled. The `F`
+and `C` bench calibration commands keep their fixed settings.
+
+#### Raised-wheel demonstration
+
+With the chassis secured and both wheels clear of the floor, connect the dashboard in Live mode and open showcase item 4. Turn X3 down until the ADC
+reading is at most 82/4095 and the filtered percentage is 0%. Check that both
+wheels are raised, then click «启动双轮空转». Gradually turn X3 up to compare
+two visible speeds. The panel shows applied PWM and both measured encoder
+speeds. The wheel outputs use the same forward direction and a 25–55% PWM
+range above the zero dead band. At zero, both motor outputs go to zero.
+
+Use «停止空转» or `X` to end the demonstration. The onboard B1 button also
+stops it. The firmware expires the wheel-spin command after 1.2 seconds
+without a dashboard heartbeat. Keep the showcase visible during the test.
+This mode accepts no navigation or calibration commands while it is active.
+The same LiDAR stop applies while the raised wheels are spinning. A simulated
+cut or stale scan cancels this mode and latches the stop. The dashboard shows
+the last received 36-beam L frame, scan and byte counters, and wheel speeds.
+
+The demo commands are `Y1` to arm at zero, `Y2` to renew and `Y0` to stop.
+Telemetry `bs=-1` means inactive, and `bs=0..550` reports applied PWM in
+permille. The legacy queued waypoint calibration commands `Q*` are omitted to fit the
+Keil 32 KiB linker limit. The `V` probe reports the latest sweep through `VIEW2`
+and retains the `FWD` status line.
+
+
 ## Calibration still to do on the bench
 
 - Wheel base `AMR_WHEEL_BASE_M` (currently 0.160) — drive a 10-turn spin and
@@ -151,7 +207,6 @@ can log a run to CSV for the report.
 - `AMR_LEFT_COUNTS_PER_M` / `AMR_RIGHT_COUNTS_PER_M` — push the robot 1.00 m by
   hand and read the counts, or run `F 0.30` on a free floor and measure with a tape.
 - IMU yaw bias — the driver already removes a sampled bias at start-up.
-- Rotation X3 has its own firmware, dashboard and wiring instructions on `demo/rotation-x3`.
 - Emergency stop: hold B1 for 1.5 s, expect `es=1` and `ESTOP  X=CLR` on the
   OLED; `X` must clear it. If `e1=0` at boot, the PA1 channel was ignored.
 - Watchdog: after a run, `rst=iwdg` in the telemetry means the previous session

@@ -457,6 +457,11 @@
               <FilePath>..\App\Src\amr_i2c.c</FilePath>
             </File>
             <File>
+              <FileName>amr_knob.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\App\Src\amr_knob.c</FilePath>
+            </File>
+            <File>
               <FileName>amr_safety.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\App\Src\amr_safety.c</FilePath>

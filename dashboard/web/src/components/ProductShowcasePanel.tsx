@@ -2,11 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ChevronDown,
+  Gauge,
   Map as MapIcon,
   Maximize2,
   Minimize2,
   RefreshCw,
   ShieldAlert,
+  Sliders,
 } from 'lucide-react';
 import {
   ARENA_M,
@@ -404,12 +406,59 @@ function drawFaultStopTimeline(c: HTMLCanvasElement | null, samples: TelemetrySa
   ctx.fillText(`t=${samples[n - 1].t.toFixed(1)}s (4轨严格对齐同一时间轴)`, w - padR, h - 3);
 }
 
+function drawKnobSparkline(c: HTMLCanvasElement | null, samples: TelemetrySample[]) {
+  const ready = prepCanvas(c);
+  if (!ready) return;
+  const { ctx, w, h } = ready;
+
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.65)';
+  ctx.fillRect(0, 0, w, h);
+
+  if (samples.length < 2) {
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.5)';
+    ctx.font = '10px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('转动旋钮时同步记录 raw 与限速比例曲线', w * 0.5, h * 0.5 + 3);
+    return;
+  }
+
+  const xOf = (i: number) => 6 + (i / Math.max(1, samples.length - 1)) * (w - 12);
+  const yRaw = (raw: number) => h - 5 - (Math.max(0, Math.min(4095, raw)) / 4095) * (h - 10);
+  const yPct = (pm: number) => h - 5 - (Math.max(0, Math.min(1000, pm)) / 1000) * (h - 10);
+
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  samples.forEach((s, i) => {
+    const x = xOf(i);
+    const y = yRaw(s.knobRaw);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  ctx.save();
+  ctx.strokeStyle = '#34d399';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  samples.forEach((s, i) => {
+    const x = xOf(i);
+    const y = yPct(s.knobPermille);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+  ctx.restore();
+}
+
 export const ProductShowcasePanel: React.FC = () => {
   const ui = useRoverUi();
   const stm32MapRef = useRef<HTMLCanvasElement | null>(null);
   const hostMapRef = useRef<HTMLCanvasElement | null>(null);
   const wheelChartRef = useRef<HTMLCanvasElement | null>(null);
   const faultChartRef = useRef<HTMLCanvasElement | null>(null);
+  const knobChartRef = useRef<HTMLCanvasElement | null>(null);
   const [wheelFilter, setWheelFilter] = useState<WheelFilter>('all');
 
   useEffect(() => {
@@ -436,11 +485,46 @@ export const ProductShowcasePanel: React.FC = () => {
       );
       drawWheelCompareChart(wheelChartRef.current, roverStore.telemetry, wheelFilter);
       drawFaultStopTimeline(faultChartRef.current, roverStore.telemetry);
+      drawKnobSparkline(knobChartRef.current, roverStore.telemetry);
       raf = requestAnimationFrame(renderAll);
     };
     raf = requestAnimationFrame(renderAll);
     return () => cancelAnimationFrame(raf);
   }, [ui.showcaseOpen, ui.showcaseFull, wheelFilter]);
+
+  const [benchRequested, setBenchRequested] = useState(false);
+  const [wheelsRaised, setWheelsRaised] = useState(false);
+  const benchDuty = ui.latestFrame?.bench_duty;
+  const benchActive = (benchDuty ?? -1) >= 0;
+  const canUseBench = ui.showcaseOpen && ui.mode === 'live' && ui.wsConnected && ui.serialConnected &&
+    typeof benchDuty === 'number';
+
+  useEffect(() => {
+    if (!canUseBench || !benchRequested) return;
+    let confirmed = false;
+    const ackDeadline = performance.now() + 2300;
+    const timer = window.setInterval(() => {
+      const active = (roverStore.ui.latestFrame?.bench_duty ?? -1) >= 0;
+      if ((!active && (confirmed || performance.now() > ackDeadline)) ||
+          document.visibilityState !== 'visible') {
+        setBenchRequested(false);
+        return;
+      }
+      confirmed ||= active;
+      roverStore.send({ action: 'raw_cmd', cmd: 'Y2' });
+    }, 300);
+    return () => {
+      window.clearInterval(timer);
+      roverStore.send({ action: 'raw_cmd', cmd: 'Y0' });
+    };
+  }, [benchRequested, canUseBench]);
+
+  useEffect(() => {
+    if (!canUseBench) {
+      setBenchRequested(false);
+      setWheelsRaised(false);
+    }
+  }, [canUseBench]);
 
   if (!ui.showcaseOpen) return null;
 
@@ -457,12 +541,30 @@ export const ProductShowcasePanel: React.FC = () => {
   const vMeasL = lastSample?.vMeasL ?? 0;
   const vMeasR = lastSample?.vMeasR ?? 0;
 
+  const knobRaw = ui.knobState.raw;
+  const knobPermille = ui.knobState.permille;
+  const knobPct = (knobPermille / 10).toFixed(1);
+  const knobMaxMps = (0.74 * (knobPermille / 1000)).toFixed(2);
+
   const fm = ui.faultMilestones;
   const liveConnected = ui.mode === 'live' && ui.serialConnected;
   const canInject = ui.mode === 'sim' || (liveConnected && typeof f?.lidar_cut === 'number');
+  const isMockOrSim = ui.mode === 'sim' || (ui.mode === 'live' && ui.serialPort === 'MOCK-ROVER');
 
   const requestReadback = (cmd: 'B' | 'D') => {
     roverStore.send({ action: 'raw_cmd', cmd });
+  };
+
+  const toggleKnobEnable = () => {
+    roverStore.send({ action: 'raw_cmd', cmd: 'K' });
+  };
+
+  const setDemoKnob = (raw: number) => {
+    if (ui.mode === 'sim') {
+      roverStore.send({ action: 'sim_set_knob', raw, enabled: true });
+    } else if (ui.serialPort === 'MOCK-ROVER') {
+      roverStore.send({ action: 'raw_cmd', cmd: `KNOB ${raw}` });
+    }
   };
 
   return (
@@ -683,11 +785,11 @@ export const ProductShowcasePanel: React.FC = () => {
         </div>
 
         {/* ==================== ITEM 3: 故障停车过程 (4轨时间对齐) ==================== */}
-        <div className="col-span-12 bg-slate-900/80 border border-slate-800 rounded-2xl p-3 flex flex-col gap-2 min-h-[230px]">
+        <div className="col-span-12 lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-3 flex flex-col gap-2 min-h-[230px]">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-1.5 text-xs font-bold text-slate-100">
               <ShieldAlert className="w-4 h-4 text-rose-400" />
-              <span>3. 故障安全停车过程（雷达计数停更 → 故障报码 → run=0 → 轮速下降 时间对齐）</span>
+              <span>3. 雷达断连急停（扫描计数、故障码、驱动状态、实测轮速）</span>
             </div>
             <div className="flex items-center gap-1.5 text-[11px]">
               <span
@@ -726,6 +828,20 @@ export const ProductShowcasePanel: React.FC = () => {
             <p className="text-xs text-amber-200">停车已锁定。雷达扫描恢复后，按「急停 X」解除锁定。</p>
           )}
 
+          {ui.mode === 'live' && (
+            <div className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs">
+              <div className="flex flex-wrap justify-between gap-1">
+                <span>雷达最后收到的 L 帧 · 36 束十六进制数据</span>
+                <span>{ui.lastLidarFrame?.ts ?? '等待雷达帧'} · {f?.lid_bytes ?? 0} 字节累计</span>
+              </div>
+              {ui.lastLidarFrame && <code className="block break-all text-cyan-200">{ui.lastLidarFrame.raw}</code>}
+              <div className="font-mono text-slate-200">
+                实测 L {vMeasL.toFixed(2)} / R {vMeasR.toFixed(2)} m/s · 寻路 run={f?.run ?? 0}
+                {' · 空转 '}{benchActive ? 'ON' : 'OFF'}{' · 急停 es='}{f?.estop ?? 0}
+              </div>
+            </div>
+          )}
+
           {/* 4-Step Causal Milestone Badges */}
           <div className="grid grid-cols-4 gap-2 font-mono text-[11px]">
             <div
@@ -761,9 +877,9 @@ export const ProductShowcasePanel: React.FC = () => {
                   : 'bg-slate-950/85 border-slate-800 text-slate-300'
               }`}
             >
-              <div className="text-[10px] text-slate-400">③ 运行使能 run</div>
+              <div className="text-[10px] text-slate-400">③ 驱动状态</div>
               <div className="font-bold truncate">
-                {fm.runZeroAt ? `t=${fm.runZeroAt.t.toFixed(1)}s run→0` : `当前 run=${f?.run ?? 0}`}
+                {fm.runZeroAt ? `t=${fm.runZeroAt.t.toFixed(1)}s 停止输出` : (benchActive ? '架空空转' : (f?.run === 1 ? '寻路运行' : '待机'))}
               </div>
             </div>
             <div
@@ -788,6 +904,137 @@ export const ProductShowcasePanel: React.FC = () => {
           </div>
         </div>
 
+        {/* ==================== ITEM 4: 电位器读数和限速比例 ==================== */}
+        <div className="col-span-12 lg:col-span-5 bg-slate-900/80 border border-slate-800 rounded-2xl p-3 flex flex-col justify-between gap-2 min-h-[230px]">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-100">
+              <Gauge className="w-4 h-4 text-emerald-400" />
+              <span>4. 电位器 knob 读数与实时限速比例 (PA0 / ADC1_IN0)</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={toggleKnobEnable}
+                disabled={benchActive || benchRequested || f?.run === 1 || f?.estop === 1}
+                title="发送串口指令 K，切换 STM32 板载电位器限速使能开关"
+                className={`flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-mono font-bold border cursor-pointer transition ${
+                  ui.knobState.enabled
+                    ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                    : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                }`}
+              >
+                <Sliders className="w-3 h-3" />
+                <span>{ui.knobState.enabled ? 'K 限速已生效: ON' : '发 K 启用限速 (当前OFF)'}</span>
+              </button>
+              <button
+                onClick={() => roverStore.send({ action: 'raw_cmd', cmd: '?' })}
+                title="发送 ? 立即查询最新 knob 读数"
+                className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Big Synchronized Dual Readout Cards */}
+          <div className="grid grid-cols-2 gap-2.5 font-mono">
+            <div className="bg-slate-950/90 border border-sky-500/35 rounded-xl p-2.5">
+              <div className="text-[11px] text-sky-300 mb-0.5">knob 原始 ADC 读数</div>
+              <div className="text-2xl font-extrabold text-sky-200 tracking-tight">
+                {knobRaw} <span className="text-xs font-normal text-slate-400">/ 4095</span>
+              </div>
+              <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden mt-2">
+                <div
+                  className="h-full bg-sky-400 transition-all duration-200"
+                  style={{ width: `${Math.min(100, (knobRaw / 4095) * 100)}%` }}
+                />
+              </div>
+              <div className="text-[10px] text-slate-400 mt-1">12-bit ADC · 20ms 硬件采样滤波</div>
+            </div>
+
+            <div className="bg-slate-950/90 border border-emerald-500/35 rounded-xl p-2.5">
+              <div className="text-[11px] text-emerald-300 mb-0.5">当前限速比例 (Permille)</div>
+              <div className="text-2xl font-extrabold text-emerald-300 tracking-tight">
+                {knobPct}% <span className="text-xs font-normal text-slate-400">({knobPermille}‰)</span>
+              </div>
+              <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden mt-2">
+                <div
+                  className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-200"
+                  style={{ width: `${Math.min(100, knobPermille / 10)}%` }}
+                />
+              </div>
+              <div className="text-[10px] text-slate-400 mt-1">
+                折算轮速上限: <strong className="text-emerald-200">{knobMaxMps} m/s</strong>{' '}
+                {ui.knobState.enabled ? '(生效中)' : '(未激活K时为 0.74 m/s)'}
+              </div>
+            </div>
+          </div>
+
+          {/* Optional Offline Rehearsal Slider for Sim / Mock-Rover ONLY */}
+          {isMockOrSim && (
+            <div className="bg-slate-950/75 border border-slate-800 rounded-xl px-3 py-1.5 flex items-center gap-2.5 text-[11px]">
+              <span className="text-slate-400 shrink-0 font-mono">模拟拧旋钮:</span>
+              <input
+                type="range"
+                min={0}
+                max={4095}
+                value={knobRaw}
+                onChange={(e) => setDemoKnob(Number(e.target.value))}
+                className="flex-1 accent-emerald-400 cursor-pointer"
+              />
+              <span className="font-mono text-emerald-300 w-12 text-right">{knobPct}%</span>
+            </div>
+          )}
+
+          <div className="rounded-xl border border-emerald-500/30 bg-slate-950/90 p-3 text-xs">
+            <div className="flex justify-between gap-2">
+              <span className="font-semibold text-slate-100">架空双轮调速</span>
+              <span className="font-mono text-emerald-300">
+                {benchActive ? `PWM ${((benchDuty ?? 0) / 10).toFixed(1)}%` : '已停止'}
+              </span>
+            </div>
+            <p className="my-2 text-slate-300">固定车身并架空两轮，将旋钮回零。启动后转动旋钮观察双轮转速。</p>
+            {canUseBench && (
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1">
+                  <input type="checkbox" checked={wheelsRaised} disabled={benchRequested || benchActive}
+                    onChange={(e) => setWheelsRaised(e.target.checked)} />
+                  两轮已架空
+                </label>
+                <button
+                  disabled={!wheelsRaised || benchRequested || benchActive ||
+                    f?.run !== 0 || f?.estop === 1 || knobPermille !== 0 || knobRaw > 82}
+                  onClick={() => {
+                    setBenchRequested(true);
+                    roverStore.send({ action: 'raw_cmd', cmd: 'Y1' });
+                  }}
+                  className="rounded-md bg-emerald-700 px-2 py-1 text-white disabled:opacity-40"
+                >
+                  {benchRequested && !benchActive ? '等待主板确认' : '启动双轮空转'}
+                </button>
+                <button
+                  disabled={!benchRequested && !benchActive}
+                  onClick={() => {
+                    roverStore.send({ action: 'raw_cmd', cmd: 'Y0' });
+                    setBenchRequested(false);
+                  }}
+                  className="rounded-md bg-rose-600 px-2 py-1 text-white disabled:opacity-40"
+                >
+                  停止空转
+                </button>
+              </div>
+            )}
+            {canUseBench && (
+              <div className="mt-2 font-mono text-slate-300">
+                实测轮速 L {vMeasL.toFixed(2)} / R {vMeasR.toFixed(2)} m/s
+              </div>
+            )}
+          </div>
+
+          {/* Synchronized Knob Trend Sparkline */}
+          <div className="h-[52px] bg-slate-950/90 border border-slate-800/90 rounded-xl p-1 flex flex-col">
+            <canvas ref={knobChartRef} className="w-full flex-1 block" />
+          </div>
+        </div>
       </div>
     </section>
   );

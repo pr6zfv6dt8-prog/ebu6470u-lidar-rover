@@ -50,6 +50,7 @@ export interface RoverFrame {
   gd?: number;
   scan_pts?: number;
   lid_scans?: number;
+  lid_bytes?: number;
   imu_samples?: number;
   imu_errors?: number;
   estop?: number;
@@ -57,6 +58,7 @@ export interface RoverFrame {
   wheel_target?: [number, number];
   wheel_meas?: [number, number];
   lidar_cut?: number | null;
+  bench_duty?: number | null;
   knob_raw?: number;
   knob_permille?: number;
   knob_enabled?: boolean;
@@ -239,6 +241,7 @@ class RoverWorldStore {
   private lidStallStreak = 0;
   private peakWheelSpeedMps = 0;
   private prevRunFlag = 0;
+  private benchStartedMs: number | null = null;
   private prevFsVal = 0;
   private seenLidar36InSession = false;
 
@@ -307,6 +310,7 @@ class RoverWorldStore {
     } as RunMetrics,
     completionSummary: null as CompletionSummary | null,
     latestFrame: null as RoverFrame | null,
+    lastLidarFrame: null as { raw: string; ts: string } | null,
     drawerOpen: false,
     drawerTab: 'sim' as 'sim' | 'acceptance' | 'terminal',
     showcaseOpen: false,
@@ -406,6 +410,7 @@ class RoverWorldStore {
     this.lidStallStreak = 0;
     this.peakWheelSpeedMps = 0;
     this.prevRunFlag = 0;
+    this.benchStartedMs = null;
     this.prevFsVal = 0;
     this.seenLidar36InSession = false;
     if (resetDistance) {
@@ -581,6 +586,7 @@ class RoverWorldStore {
       case 'status': {
         this.updateUi({
           mode: msg.mode,
+          lastLidarFrame: msg.mode === 'live' && msg.serial_connected ? this.ui.lastLidarFrame : null,
           serialConnected: msg.serial_connected,
           serialPort: msg.serial_port,
           serialBaud: msg.serial_baud,
@@ -647,6 +653,9 @@ class RoverWorldStore {
         break;
       }
       case 'lidar36': {
+        if (typeof msg.raw === 'string' && typeof msg.ts === 'string') {
+          this.updateUi({ lastLidarFrame: { raw: msg.raw, ts: msg.ts } });
+        }
         if (Array.isArray(msg.rays)) {
           this.seenLidar36InSession = true;
           this.liveRays = msg.rays;
@@ -680,7 +689,9 @@ class RoverWorldStore {
       case 'fault_event': {
         const fs = Number(msg.fs ?? 0);
         const fsHex = String(msg.fs_hex || `0x${fs.toString(16).padStart(2, '0')}`);
-        const curT = this.ui.latestFrame?.t ?? 0;
+        const curT = this.benchStartedMs === null
+          ? (this.ui.latestFrame?.t ?? 0)
+          : (performance.now() - this.benchStartedMs) / 1000;
         if (fs !== 0) {
           this.ui.faultMilestones = {
             ...this.ui.faultMilestones,
@@ -857,10 +868,15 @@ class RoverWorldStore {
         this.prevSampleWd = [frame.wd[0], frame.wd[1]];
 
         // LiDAR scan counter & stall detection + Fault-stop 4-step causal milestone tracker
+        const benchActive = (frame.bench_duty ?? -1) >= 0;
+        const activeFlag = (frame.run === 1 || benchActive) ? 1 : 0;
+        if (benchActive && this.prevRunFlag === 0) this.benchStartedMs = performance.now();
+        if (frame.run === 1) this.benchStartedMs = null;
+        const sampleTime = this.benchStartedMs === null ? frame.t : (performance.now() - this.benchStartedMs) / 1000;
         const lidScans = Number(frame.lid_scans ?? 0);
         const lidDelta =
           this.prevLidScans !== null && lidScans >= this.prevLidScans ? lidScans - this.prevLidScans : 0;
-        if (this.prevLidScans !== null && lidScans === this.prevLidScans && (frame.run === 1 || (frame.fs ?? 0) !== 0)) {
+        if (this.prevLidScans !== null && lidScans === this.prevLidScans && (activeFlag === 1 || (frame.fs ?? 0) !== 0)) {
           this.lidStallStreak += 1;
         } else if (lidDelta > 0) {
           this.lidStallStreak = 0;
@@ -869,37 +885,37 @@ class RoverWorldStore {
         const lidStalled = this.lidStallStreak >= (this.ui.mode === 'sim' ? 5 : 1) && ((frame.fs & 0x04) !== 0 || this.lidStallStreak >= 2);
 
         const maxWheelAbs = Math.max(Math.abs(vMeasL), Math.abs(vMeasR));
-        if (frame.run === 1 && maxWheelAbs > this.peakWheelSpeedMps) {
+        if (activeFlag === 1 && maxWheelAbs > this.peakWheelSpeedMps) {
           this.peakWheelSpeedMps = maxWheelAbs;
         }
 
         const fm = { ...this.ui.faultMilestones };
         if (lidStalled && !fm.lidarStallAt) {
-          fm.lidarStallAt = { t: frame.t, scans: lidScans };
+          fm.lidarStallAt = { t: sampleTime, scans: lidScans };
         }
         const curFs = Number(frame.fs ?? 0);
         const curEstop = Number(frame.estop ?? 0);
         if ((curFs !== 0 || curEstop !== 0) && (this.prevFsVal === 0 || !fm.faultCodeAt)) {
           fm.faultCodeAt = {
-            t: frame.t,
+            t: sampleTime,
             fs: curFs,
             fsHex: frame.fs_hex || `0x${curFs.toString(16).padStart(2, '0')}`,
             label: decodeFaultBits(curFs, curEstop),
           };
         }
-        if (this.prevRunFlag === 1 && frame.run === 0) {
-          fm.runZeroAt = { t: frame.t };
+        if (this.prevRunFlag === 1 && activeFlag === 0) {
+          fm.runZeroAt = { t: sampleTime };
         }
         if (
           (fm.runZeroAt || fm.faultCodeAt) &&
           !fm.wheelsZeroAt &&
-          frame.run === 0 &&
+          activeFlag === 0 &&
           maxWheelAbs <= 0.025 &&
           this.peakWheelSpeedMps > 0.04
         ) {
-          fm.wheelsZeroAt = { t: frame.t, peakBeforeMps: this.peakWheelSpeedMps };
+          fm.wheelsZeroAt = { t: sampleTime, peakBeforeMps: this.peakWheelSpeedMps };
         }
-        if (curFs === 0 && curEstop === 0 && frame.run === 1 && this.prevRunFlag === 0) {
+        if (curFs === 0 && curEstop === 0 && activeFlag === 1 && this.prevRunFlag === 0) {
           // Starting a clean active run clears old fault stop milestones
           fm.lidarStallAt = null;
           fm.faultCodeAt = null;
@@ -908,7 +924,7 @@ class RoverWorldStore {
           this.peakWheelSpeedMps = maxWheelAbs;
         }
         this.ui.faultMilestones = fm;
-        this.prevRunFlag = frame.run;
+        this.prevRunFlag = activeFlag;
         this.prevFsVal = curFs;
 
         const pathLen =
@@ -919,7 +935,7 @@ class RoverWorldStore {
               : 0;
 
         this.telemetry.push({
-          t: frame.t,
+          t: sampleTime,
           gz: frame.gz,
           gpk: frame.gpk,
           hz: frame.hz,
@@ -934,7 +950,7 @@ class RoverWorldStore {
           lidStalled,
           fs: curFs,
           fsHex: frame.fs_hex || '0x00',
-          run: frame.run,
+          run: activeFlag,
           knobRaw,
           knobPermille,
           mapOcc: frame.map_occ ?? 0,
