@@ -41,7 +41,8 @@ npm run build    # 构建静态包到 dashboard/web/dist
 2. 查看 `fs=0x05`、`run=0`、左右轮速和实体车。面板保留最近收到的 36 束 `L` 帧及接收时间，并显示雷达字节累计和扫描圈数。故障时二者停止增长，蓝牙遥测继续更新。
 3. 点「恢复雷达」发送 `J`，等待扫描恢复，再按「急停 X」解除锁定。需要再次行驶时，手动下发新任务。
 
-Rotation X3 调速演示使用 `demo/rotation-x3` 分支的固件和该分支的操作面板。进入「验收展示页」第 4 项，按该分支 `final-amr/README.md` 的接线和测试步骤操作。
+FINAL-TEST 的 Rotation X3 调速和蓝牙急停共用同一固件与面板。完整部署及录制步骤见 [FINAL-TEST 发布手册](../releases/FINAL-TEST/README.md)。
+
 在实车模式展开产品展示面板第 4 项，可以查看 Rotation X3 的原始 ADC、滤波比例和启用状态。第 2 项显示轮速，实车的实测曲线由编码器位移换算，目标曲线由规划指令估算。接线和两档演示步骤见 [Rotation X3](../final-amr/README.md#rotation-x3-wiring-and-demonstration)。
 
 ### 架空双轮调速

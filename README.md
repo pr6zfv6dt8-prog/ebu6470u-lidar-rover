@@ -1,5 +1,7 @@
 # 雷达小车 · STM32 自主导航
 
+> **FINAL-TEST** 把自动寻路、Rotation X3 直行与架空调速、雷达断连急停放在同一套固件和面板。参见 [发布与部署手册](releases/FINAL-TEST/README.md) 和 [代码来源清单](releases/FINAL-TEST/SOURCE-ORIGINS.md)。
+
 基于 NUCLEO-F446RE 的个人课程项目。从单侧电机调速出发，逐步加入传感器、无线遥测和实车导航。
 
 > **最新开发状态、已知问题与下一步：见 [`HANDOFF.md`](HANDOFF.md)（2026-12-07）。**
