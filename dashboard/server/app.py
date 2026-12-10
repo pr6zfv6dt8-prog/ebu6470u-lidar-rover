@@ -203,6 +203,7 @@ def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
         "knob_permille": knob_permille,
         "knob_enabled": knob_state == "1" if knob_state in ("0", "1") else None,
         "estop": int(kv.get("es", "0")),
+        "bench_duty": int(kv["bs"]) if "bs" in kv else None,
         "hz": int(kv.get("hz", "0")),
         "iz_ms": int(kv.get("iz", "0")),
         "oz_ms": int(kv.get("oz", "0")),
@@ -1067,6 +1068,7 @@ class RoverHub:
                 "knob_permille": amr["knob_permille"],
                 "knob_enabled": self.knob_enabled,
                 "estop": amr["estop"],
+                "bench_duty": amr["bench_duty"],
                 "rst": amr["rst"],
                 "exit_time_s": amr["exit_time_s"],
                 "return_time_s": amr["return_time_s"],
@@ -1792,7 +1794,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
             elif action == "raw_cmd":
                 cmd_str = str(msg.get("cmd", "")).strip()
-                if cmd_str:
+                if cmd_str == "Y2" and hub.mode == "live":
+                    hub._write_serial_raw(cmd_str)
+                elif cmd_str:
                     await hub.broadcast({"type": "terminal", "dir": "tx", "line": cmd_str})
                     if hub.mode == "live":
                         hub._write_serial_raw(cmd_str)

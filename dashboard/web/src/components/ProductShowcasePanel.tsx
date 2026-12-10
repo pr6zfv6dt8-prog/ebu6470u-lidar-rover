@@ -492,6 +492,40 @@ export const ProductShowcasePanel: React.FC = () => {
     return () => cancelAnimationFrame(raf);
   }, [ui.showcaseOpen, ui.showcaseFull, wheelFilter]);
 
+  const [benchRequested, setBenchRequested] = useState(false);
+  const [wheelsRaised, setWheelsRaised] = useState(false);
+  const benchDuty = ui.latestFrame?.bench_duty;
+  const benchActive = (benchDuty ?? -1) >= 0;
+  const canUseBench = ui.showcaseOpen && ui.mode === 'live' && ui.wsConnected && ui.serialConnected &&
+    typeof benchDuty === 'number';
+
+  useEffect(() => {
+    if (!canUseBench || !benchRequested) return;
+    let confirmed = false;
+    const ackDeadline = performance.now() + 2300;
+    const timer = window.setInterval(() => {
+      const active = (roverStore.ui.latestFrame?.bench_duty ?? -1) >= 0;
+      if ((!active && (confirmed || performance.now() > ackDeadline)) ||
+          document.visibilityState !== 'visible') {
+        setBenchRequested(false);
+        return;
+      }
+      confirmed ||= active;
+      roverStore.send({ action: 'raw_cmd', cmd: 'Y2' });
+    }, 300);
+    return () => {
+      window.clearInterval(timer);
+      roverStore.send({ action: 'raw_cmd', cmd: 'Y0' });
+    };
+  }, [benchRequested, canUseBench]);
+
+  useEffect(() => {
+    if (!canUseBench) {
+      setBenchRequested(false);
+      setWheelsRaised(false);
+    }
+  }, [canUseBench]);
+
   if (!ui.showcaseOpen) return null;
 
   const f = ui.latestFrame;
@@ -873,6 +907,7 @@ export const ProductShowcasePanel: React.FC = () => {
             <div className="flex items-center gap-1.5">
               <button
                 onClick={toggleKnobEnable}
+                disabled={benchActive || benchRequested}
                 title="发送串口指令 K，切换 STM32 板载电位器限速使能开关"
                 className={`flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-mono font-bold border cursor-pointer transition ${
                   ui.knobState.enabled
@@ -942,6 +977,51 @@ export const ProductShowcasePanel: React.FC = () => {
               <span className="font-mono text-emerald-300 w-12 text-right">{knobPct}%</span>
             </div>
           )}
+
+          <div className="rounded-xl border border-emerald-500/30 bg-slate-950/90 p-3 text-xs">
+            <div className="flex justify-between gap-2">
+              <span className="font-semibold text-slate-100">架空双轮调速</span>
+              <span className="font-mono text-emerald-300">
+                {benchActive ? `PWM ${((benchDuty ?? 0) / 10).toFixed(1)}%` : '已停止'}
+              </span>
+            </div>
+            <p className="my-2 text-slate-300">固定车身并架空两轮，将旋钮回零。启动后转动旋钮观察双轮转速。</p>
+            {canUseBench && (
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1">
+                  <input type="checkbox" checked={wheelsRaised} disabled={benchRequested || benchActive}
+                    onChange={(e) => setWheelsRaised(e.target.checked)} />
+                  两轮已架空
+                </label>
+                <button
+                  disabled={!wheelsRaised || benchRequested || benchActive ||
+                    f?.run !== 0 || f?.estop === 1 || knobPermille !== 0 || knobRaw > 82}
+                  onClick={() => {
+                    setBenchRequested(true);
+                    roverStore.send({ action: 'raw_cmd', cmd: 'Y1' });
+                  }}
+                  className="rounded-md bg-emerald-700 px-2 py-1 text-white disabled:opacity-40"
+                >
+                  {benchRequested && !benchActive ? '等待主板确认' : '启动双轮空转'}
+                </button>
+                <button
+                  disabled={!benchRequested && !benchActive}
+                  onClick={() => {
+                    roverStore.send({ action: 'raw_cmd', cmd: 'Y0' });
+                    setBenchRequested(false);
+                  }}
+                  className="rounded-md bg-rose-600 px-2 py-1 text-white disabled:opacity-40"
+                >
+                  停止空转
+                </button>
+              </div>
+            )}
+            {canUseBench && (
+              <div className="mt-2 font-mono text-slate-300">
+                实测轮速 L {vMeasL.toFixed(2)} / R {vMeasR.toFixed(2)} m/s
+              </div>
+            )}
+          </div>
 
           {/* Synchronized Knob Trend Sparkline */}
           <div className="h-[52px] bg-slate-950/90 border border-slate-800/90 rounded-xl p-1 flex flex-col">

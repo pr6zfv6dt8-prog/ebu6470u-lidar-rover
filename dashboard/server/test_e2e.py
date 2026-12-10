@@ -186,6 +186,56 @@ def main() -> None:
                         got_knob_frame = True
                 assert got_knob_evt and got_knob_frame, (got_knob_evt, got_knob_frame)
 
+                async def wait_message(predicate):
+                    async with asyncio.timeout(4.0):
+                        while True:
+                            frame = json.loads(await ws.recv())
+                            if predicate(frame):
+                                return frame
+
+                async def raw(cmd):
+                    await ws.send(json.dumps({"action": "raw_cmd", "cmd": cmd}))
+
+                async def bench_frame(duty):
+                    return await wait_message(lambda frame: frame.get("type") == "frame"
+                                              and frame.get("bench_duty") == duty)
+
+                async def terminal(line):
+                    await wait_message(lambda msg: msg.get("type") == "terminal"
+                                       and msg.get("line") == line)
+
+                await raw("Y1")
+                await terminal("BT: BENCH REFUSED")
+                await raw("KNOB 0")
+                await raw("Y1")
+                idle = await bench_frame(0)
+                assert idle["run"] == 0 and idle["wheel_meas"] == [0, 0], idle
+                await raw("Y2")
+                await raw("G")
+                await terminal("BT: BENCH LOCK")
+                await raw("KNOB 1024")
+                slow = await bench_frame(325)
+                await raw("Y2")
+                await raw("KNOB 3072")
+                fast = await bench_frame(475)
+                assert fast["pose"] == slow["pose"] == idle["pose"], fast
+                assert fast["run"] == slow["run"] == 0, fast
+                assert all(hi > lo > 0 for lo, hi in zip(slow["wheel_meas"], fast["wheel_meas"])), (slow, fast)
+                await raw("KNOB 0")
+                await bench_frame(0)
+                await raw("KNOB 3072")
+                await bench_frame(475)
+                # Let the heartbeat expire while the knob remains high.
+                stopped = await bench_frame(-1)
+                assert stopped["wheel_meas"] == [0, 0] and stopped["run"] == 0, stopped
+                await raw("Y2")
+                await bench_frame(-1)
+                await raw("KNOB 0")
+                await raw("Y1")
+                await bench_frame(0)
+                await raw("Y0")
+                await bench_frame(-1)
+
                 # Verify fault-stop sequence (`FAULT 0x04` -> fault_event + fs=0x04 + run=0 + wheel_meas=0)
                 await ws.send(json.dumps({"action": "raw_cmd", "cmd": "FAULT 0x04"}))
                 got_fault_evt = False

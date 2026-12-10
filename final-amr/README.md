@@ -173,6 +173,27 @@ power cycle or hardware reset, enable `K` again for the demonstration. The
 maximum wheel target is 0.74 m/s times the knob gain while enabled. The `F`
 and `C` bench calibration commands keep their fixed settings.
 
+#### Raised-wheel demonstration
+
+With the chassis secured and both wheels clear of the floor, connect the demo
+dashboard in Live mode and open showcase item 4. Turn X3 down until the ADC
+reading is at most 82/4095 and the filtered percentage is 0%. Check that both
+wheels are raised, then click «启动双轮空转». Gradually turn X3 up to compare
+two visible speeds. The panel shows applied PWM and both measured encoder
+speeds. The wheel outputs use the same forward direction and a 25–55% PWM
+range above the zero dead band. At zero, both motor outputs go to zero.
+
+Use «停止空转» or `X` to end the demonstration. The onboard B1 button also
+stops it. The firmware expires the wheel-spin command after 1.2 seconds
+without a dashboard heartbeat. Keep the showcase visible during the test.
+This mode accepts no navigation or calibration commands while it is active.
+
+The demo commands are `Y1` to arm at zero, `Y2` to renew and `Y0` to stop.
+Telemetry `bs=-1` means inactive, and `bs=0..550` reports applied PWM in
+permille. This demo build omits the legacy queued waypoint calibration
+commands `Q*` to fit the Keil 32 KiB linker limit. The main build keeps them.
+
+
 ## Calibration still to do on the bench
 
 - Wheel base `AMR_WHEEL_BASE_M` (currently 0.160) — drive a 10-turn spin and

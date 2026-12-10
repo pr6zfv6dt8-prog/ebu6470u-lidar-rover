@@ -24,7 +24,10 @@ enum {
     DRIVE_MS = 10,
     CONTROL_MS = 20,
     REPORT_MS = 1000,
-    SCAN_BINS = 240
+    SCAN_BINS = 240,
+    KNOB_BENCH_HEARTBEAT_MS = 1200,
+    KNOB_BENCH_MIN_DUTY = 250,
+    KNOB_BENCH_MAX_DUTY = 550
 };
 
 static uint32_t dbg_loops;
@@ -113,10 +116,6 @@ static int dump_row = -1;
 static bool dump_mirror;
 #define BT_MAP_N (AMR_MAP_W / 2)
 static int bt_map_row = -1;
-#define PATH_MAX 8
-static float path_m[PATH_MAX];
-static float path_d[PATH_MAX];
-static int path_n;
 static bool navigation_paused;
 static AmrCmd nav_cmd;
 static float nav_yaw_trim;
@@ -125,6 +124,9 @@ static uint32_t drive_last_ms;
 static uint8_t oled_flush_left;
 static bool bench_active;
 static bool wheels_still = true;
+/* A nonnegative duty marks the dedicated, non-navigation demo. */
+static int knob_bench_duty = -1;
+static uint32_t knob_bench_seen_at;
 
 static void panic(const char *tag)
 {
@@ -359,6 +361,13 @@ static void drive_resync(void)
     nav_v_ramp = 0.0f;
 }
 
+static void knob_bench_stop(void)
+{
+    knob_bench_duty = -1;
+    amr_motor_hold();
+    amr_vcp_write("BT: BENCH OFF\r\n");
+}
+
 static void drive_sample(uint32_t now)
 {
     int32_t left_counts, right_counts;
@@ -377,6 +386,19 @@ static void drive_sample(uint32_t now)
     dr = (float)right_counts / AMR_RIGHT_COUNTS_PER_M;
     dbg_dl_sum += dl;
     dbg_dr_sum += dr;
+    if (knob_bench_duty >= 0) {
+        if (amr_estop_latched() || amr_knob_errors() ||
+            (uint32_t)(now - knob_bench_seen_at) >= KNOB_BENCH_HEARTBEAT_MS) {
+            knob_bench_stop();
+        } else {
+            int level = amr_knob_raw() <= 82u ? 0 : amr_knob_permille();
+            knob_bench_duty = level == 0 ? 0 : KNOB_BENCH_MIN_DUTY +
+                level * (KNOB_BENCH_MAX_DUTY - KNOB_BENCH_MIN_DUTY) / 1000;
+            amr_motor_raw(AMR_LEFT_MOTOR_SIGN * knob_bench_duty,
+                          AMR_RIGHT_MOTOR_SIGN * knob_bench_duty);
+        }
+        return;
+    }
     distance = 0.5f * (dl + dr);
     rel = amr_wrap_pi(imu_theta - theta_ref);
     dth = amr_wrap_pi(rel - theta_prev);
@@ -548,6 +570,11 @@ static void control_step(float dt)
         nav_yaw_trim = 0.0f;
         amr_motor_hold();
         amr_mission_set_odom(&mission, &odom_pose);
+        return;
+    }
+    if (knob_bench_duty >= 0) {
+        if (button) knob_bench_stop();
+        previous_button = button;
         return;
     }
     if (button && !previous_button) {
@@ -859,7 +886,7 @@ static void report(void)
                    "glo=%d gd=%u "
                    "scan=%lu "
                    "cmd=%.2f,%.2f imu=%lu/%lu gz=%.1f gpk=%.1f bad=%lu lid=%lu/%lu/%lu gaps=%lu flt=%lu rty=%lu "
-                   "fs=0x%02x knob=%u/%u/%u es=%d e1=%d hz=%lu oz=%lu iz=%lu sk=%lu mp=%lu rb=%lu "
+                   "fs=0x%02x knob=%u/%u/%u bs=%d es=%d e1=%d hz=%lu oz=%lu iz=%lu sk=%lu mp=%lu rb=%lu "
                    "wd=%.3f,%.3f rst=%s et=%.1f rt=%.1f\r\n",
                    amr_state_name(mission.state), started ? 1 : 0,
                    pose.x, pose.y, pose.theta, mission.icp.valid ? 1 : 0,
@@ -878,6 +905,7 @@ static void report(void)
                    (unsigned long)amr_lidar_stats.faults,
                    (unsigned long)amr_lidar_stats.restarts,
                    faults, amr_knob_raw(), amr_knob_permille(), (unsigned)amr_knob_enabled(),
+                   knob_bench_duty,
                    amr_estop_latched() ? 1 : 0, amr_estop_ext_present() ? 1 : 0,
                    (unsigned long)(dbg_loops - dbg_loops_last),
                    (unsigned long)dbg_oled_ms, (unsigned long)dbg_int_ms,
@@ -1003,7 +1031,31 @@ int main(void)
                           mission.state == AMR_STATE_FAULT,
                           amr_knob_errors() == 0u);
 
-        switch (amr_bt_poll(&cx, &cy, &cz)) {
+        AmrBtCommand command = amr_bt_poll(&cx, &cy, &cz);
+
+        if (knob_bench_duty >= 0 && command != AMR_BT_NONE &&
+            command != AMR_BT_STOP && command != AMR_BT_KNOB_BENCH) {
+            amr_vcp_write("BT: BENCH LOCK\r\n");
+            command = AMR_BT_NONE;
+        }
+        switch (command) {
+        case AMR_BT_KNOB_BENCH:
+            if (cx == 0.0f && knob_bench_duty >= 0) {
+                knob_bench_stop();
+            } else if (cx == 2.0f && knob_bench_duty >= 0) {
+                knob_bench_seen_at = now;
+            } else if (cx == 1.0f && knob_bench_duty < 0) {
+                if (!started && !amr_estop_latched() && wheels_still &&
+                    amr_knob_samples() && !amr_knob_errors() &&
+                    amr_knob_permille() == 0u && amr_knob_raw() <= 82u) {
+                    knob_bench_seen_at = now;
+                    knob_bench_duty = 0;
+                    amr_vcp_write("BT: BENCH ON\r\n");
+                } else {
+                    amr_vcp_write("BT: BENCH REFUSED\r\n");
+                }
+            }
+            break;
         case AMR_BT_GO:
             if (amr_estop_latched()) {
                 amr_vcp_write("ESTOP: X\r\n");
@@ -1013,6 +1065,7 @@ int main(void)
             amr_vcp_write("BT: GO\r\n");
             break;
         case AMR_BT_STOP:
+            if (knob_bench_duty >= 0) knob_bench_stop();
             started = false;
             nav_cmd = (AmrCmd){ 0.0f, 0.0f };
             nav_yaw_trim = 0.0f;
@@ -1109,44 +1162,6 @@ int main(void)
                            (double)odom_pose.x, (double)odom_pose.y,
                            (double)(odom_pose.theta * 57.2958f), (double)AMR_MAP_RES);
             break;
-        case AMR_BT_QPUSH:
-            if (path_n < PATH_MAX) {
-                float metres = 0.0f;
-                float degrees = 0.0f;
-
-                if ((int)cy == 0) {
-                    metres = cx;
-                } else if ((int)cy == 1) {
-                    degrees = cx;
-                } else {
-                    degrees = -cx;
-                }
-                path_m[path_n] = metres;
-                path_d[path_n] = degrees;
-                ++path_n;
-                amr_vcp_printf("BT: Q%d m=%.2f d=%.0f\r\n", path_n, (double)metres,
-                               (double)degrees);
-            } else {
-                amr_vcp_printf("BT: Q full\r\n");
-            }
-            break;
-        case AMR_BT_QCLEAR:
-            path_n = 0;
-            amr_vcp_printf("BT: Q clear\r\n");
-            break;
-        case AMR_BT_QRUN:
-            amr_vcp_printf("BT: Q run n=%d\r\n", path_n);
-            bench_active = true;
-            for (int i = 0; i < path_n; ++i) {
-                if (amr_estop_latched()) break;
-                bench_course(path_m[i], path_d[i]);
-            }
-            bench_active = false;
-            amr_motor_hold();
-            drive_resync();
-            amr_vcp_printf("BT: Q done pose=%.2f,%.2f,%.1f\r\n", (double)odom_pose.x,
-                           (double)odom_pose.y, (double)(odom_pose.theta * 57.2958f));
-            break;
         default:
             break;
         }
@@ -1202,7 +1217,7 @@ int main(void)
 
         now = HAL_GetTick();
         service_sensors(now);
-        map_tick();
+        if (knob_bench_duty < 0) map_tick();
 
         if ((int32_t)(now - control_due) >= 0) {
             float dt = (now - last_control) / 1000.0f;

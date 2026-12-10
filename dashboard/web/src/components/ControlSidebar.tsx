@@ -28,6 +28,8 @@ export const ControlSidebar: React.FC = () => {
     roverStore.updateUi({ startCell: start, goalCell: goal });
   };
 
+  const benchActive = (ui.latestFrame?.bench_duty ?? -1) >= 0;
+
   const launchFresh = () => {
     roverStore.updateUi({ guardAlert: null, completionSummary: null });
     roverStore.send({
@@ -257,7 +259,7 @@ export const ControlSidebar: React.FC = () => {
 
           <div className="grid grid-cols-2 gap-2">
             <button
-              disabled={ui.mode === 'replay'}
+              disabled={ui.mode === 'replay' || benchActive}
               onClick={launchFresh}
               className="flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-600 hover:from-cyan-400 hover:to-sky-500 disabled:opacity-40 text-slate-950 font-bold text-xs shadow-lg shadow-cyan-500/20 transition cursor-pointer"
             >
@@ -265,7 +267,7 @@ export const ControlSidebar: React.FC = () => {
               {ui.autoReturnOnDone ? '全新往返 S→E→G→返' : '全新出发 S→E→G'}
             </button>
             <button
-              disabled={ui.mode === 'replay'}
+              disabled={ui.mode === 'replay' || benchActive}
               onClick={launchRetain}
               className="flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-amber-500/40 disabled:opacity-40 text-amber-300 font-semibold text-xs transition cursor-pointer"
             >

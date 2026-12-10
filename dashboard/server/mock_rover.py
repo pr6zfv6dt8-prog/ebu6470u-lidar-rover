@@ -35,6 +35,7 @@ class MockRover:
         self.lid_scans = 240
         self.imu_samples = 1200
         self.knob_enabled = False
+        self.bench_until = 0.0
         self.knob_raw = 3072
         self.knob_permille = 750
         self.fs = 0
@@ -70,13 +71,17 @@ class MockRover:
         gz = self.w * 57.2958
         gpk = abs(gz) + (4.2 if self.running else 0.1)
         path_n = 14 if self.running else 0
+        bench_duty = -1
+        if self.bench_until:
+            bench_duty = 250 + 300 * self.knob_permille // 1000 if self.knob_raw > 82 else 0
+            dl = dr = bench_duty / 1000.0
         self.emit(
             f"AMR st={self.state} run={1 if self.running else 0} "
             f"pose={self.x:.2f},{self.y:.2f},{self.th:.2f} icp=0 map=320 path={path_n} "
             f"np=0.0 diag=0 front=0.72 left=0.35 right=0.34 glo=-20 gd=12 scan=2400 "
             f"cmd={self.v:.2f},{self.w:.2f} imu={self.imu_samples}/0 gz={gz:.1f} gpk={gpk:.1f} bad=0 "
             f"lid=40000/{self.lid_scans}/0 gaps=0 flt=0 rty=0 fs=0x{self.fs:02x} "
-            f"knob={self.knob_raw}/{self.knob_permille}/{int(self.knob_enabled)} es={1 if (self.fs & 1) else 0} e1=0 "
+            f"knob={self.knob_raw}/{self.knob_permille}/{int(self.knob_enabled)} bs={bench_duty} es={1 if (self.fs & 1) else 0} e1=0 "
             f"hz=4200 oz=8 iz=6 sk=1 mp=2 rb=1 wd={dl:.3f},{dr:.3f} rst=pin"
         )
 
@@ -99,6 +104,10 @@ class MockRover:
             now = time.time()
             with self.lock:
                 self.imu_samples += 33
+                if self.bench_until and now >= self.bench_until:
+                    self.bench_until = 0.0
+                    self.emit("BT: BENCH OFF")
+                    self.emit_amr()
                 if not self.lidar_stalled:
                     self.lid_scans += 3
                 if now < self.silence_until:
@@ -141,7 +150,24 @@ class MockRover:
         cmd = parts[0].upper()
         with self.lock:
             self.rx_commands.append(cmd)
-            if cmd == "S" and len(parts) >= 3:
+            if cmd == "Y1":
+                if not self.running and self.knob_raw <= 82 and not self.fs and not self.bench_until:
+                    self.bench_until = time.time() + 1.2
+                    self.emit("BT: BENCH ON")
+                    self.emit_amr()
+                else:
+                    self.emit("BT: BENCH REFUSED")
+            elif cmd == "Y2":
+                if self.bench_until:
+                    self.bench_until = time.time() + 1.2
+            elif cmd == "Y0":
+                if self.bench_until:
+                    self.bench_until = 0.0
+                    self.emit("BT: BENCH OFF")
+                    self.emit_amr()
+            elif self.bench_until and cmd not in ("X", "KNOB", "?"):
+                self.emit("BT: BENCH LOCK")
+            elif cmd == "S" and len(parts) >= 3:
                 self.x, self.y, self.th = float(parts[1]), float(parts[2]), 0.0
                 self.running = False
                 self.state = "IDLE"
@@ -155,6 +181,7 @@ class MockRover:
                 self.state = "TO_EXIT"
                 self.emit("BT: GO")
             elif cmd == "X":
+                self.bench_until = 0.0
                 self.running = False
                 self.v, self.w = 0.0, 0.0
                 if self.fs != 0:

@@ -233,24 +233,13 @@ static void handle_line(const char *text)
         pending = AMR_BT_CAL;
     } else if ((text[0] == 'P' || text[0] == 'p') && parse_pair(text + 1, &pending_x, &pending_y)) {
         pending = AMR_BT_PULSE;
+    } else if (text[0] == 'Y' && text[1] >= '0' && text[1] <= '2' && text[2] == '\0') {
+        pending_x = (float)(text[1] - '0');
+        pending = AMR_BT_KNOB_BENCH;
     } else if (text[0] == 'K' || text[0] == 'k') {
         pending = AMR_BT_KNOB;
     } else if (text[0] == 'D' || text[0] == 'd') {
         pending = AMR_BT_DUMP;
-    } else if (text[0] == 'Q' || text[0] == 'q') {
-        char c = text[1];
-
-        if (c == 'X' || c == 'x') {
-            pending = AMR_BT_QCLEAR;
-        } else if (c == 'G' || c == 'g') {
-            pending = AMR_BT_QRUN;
-        } else if (c == 'F' || c == 'f' || c == 'L' || c == 'l' || c == 'R' || c == 'r') {
-            float v;
-            if (!parse_float(text + 2, &v, NULL)) v = (c == 'F' || c == 'f') ? 0.70f : 90.0f;
-            pending_x = v;
-            pending_y = (c == 'F' || c == 'f') ? 0.0f : ((c == 'L' || c == 'l') ? 1.0f : 2.0f);
-            pending = AMR_BT_QPUSH;
-        }
     } else if (text[0] == 'B' || text[0] == 'b') {
         pending = AMR_BT_MAPBT;
     } else if (text[0] == '?') {
