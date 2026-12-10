@@ -117,12 +117,6 @@ export const EngineeringDrawer: React.FC = () => {
             </strong>
           </span>
           <span>
-            电位器:{' '}
-            <strong className="text-sky-300">
-              {ui.knobState.raw}/{(ui.knobState.permille / 10).toFixed(0)}%
-            </strong>
-          </span>
-          <span>
             故障位:{' '}
             <strong className={(ui.latestFrame?.fs ?? 0) !== 0 ? 'text-rose-400' : 'text-emerald-400'}>
               {ui.latestFrame?.fs_hex ?? '0x00'}

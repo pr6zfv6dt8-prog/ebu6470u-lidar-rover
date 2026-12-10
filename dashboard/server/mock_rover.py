@@ -39,6 +39,7 @@ class MockRover:
         self.knob_permille = 750
         self.fs = 0
         self.lidar_stalled = False
+        self.lidar_cut = False
         self.silence_until = 0.0
         self.stop_evt = threading.Event()
         self.rx_commands: list[str] = []
@@ -76,7 +77,7 @@ class MockRover:
             f"np=0.0 diag=0 front=0.72 left=0.35 right=0.34 glo=-20 gd=12 scan=2400 "
             f"cmd={self.v:.2f},{self.w:.2f} imu={self.imu_samples}/0 gz={gz:.1f} gpk={gpk:.1f} bad=0 "
             f"lid=40000/{self.lid_scans}/0 gaps=0 flt=0 rty=0 fs=0x{self.fs:02x} "
-            f"knob={self.knob_raw}/{self.knob_permille} es={1 if (self.fs & 1) else 0} e1=0 "
+            f"knob={self.knob_raw}/{self.knob_permille} es={1 if (self.fs & 1) else 0} e1=0 lf={int(self.lidar_cut)} "
             f"hz=4200 oz=8 iz=6 sk=1 mp=2 rb=1 wd={dl:.3f},{dr:.3f} rst=pin"
         )
 
@@ -150,18 +151,37 @@ class MockRover:
                 self.running = False
                 self.emit(f"BT: GOAL {self.gx:.2f},{self.gy:.2f}")
             elif cmd == "G":
+                if self.fs & 1:
+                    self.emit("ESTOP: X")
+                    return
                 self.running = True
                 self.state = "TO_EXIT"
                 self.emit("BT: GO")
+            elif cmd == "!":
+                prev_fs = self.fs
+                self.lidar_stalled = self.lidar_cut = True
+                self.fs |= 0x05
+                self.running = False
+                self.v, self.w = 0.0, 0.0
+                self.emit("BT: LIDAR CUT")
+                self.emit(f"FAULT fs=0x{self.fs:02x} was=0x{prev_fs:02x} es=lid_demo")
+                self.emit_amr()
+            elif cmd == "J":
+                self.lidar_cut = self.lidar_stalled = False
+                self.emit("BT: LIDAR ON")
+                self.emit_amr()
             elif cmd == "X":
                 self.running = False
                 self.v, self.w = 0.0, 0.0
-                if self.fs != 0:
+                if self.lidar_cut:
+                    self.emit("BT: STOP, LIDAR locked")
+                elif self.fs != 0:
                     self.fs = 0
                     self.lidar_stalled = False
                     self.emit("BT: STOP, cleared")
                 else:
                     self.emit("BT: STOP")
+                self.emit_amr()
             elif cmd == "K":
                 self.knob_enabled = not self.knob_enabled
                 self.emit(

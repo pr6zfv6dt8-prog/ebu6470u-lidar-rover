@@ -217,7 +217,7 @@ export const App: React.FC = () => {
           {/* Expandable 4-Item Video & Acceptance Showcase Toggle */}
           <button
             onClick={() => roverStore.updateUi({ showcaseOpen: !ui.showcaseOpen })}
-            title="展开/收起拍摄与验收专项展示页（车载建图/规划、双轮目标与实测轮速、故障停车4轨时序、电位器限速）"
+            title="展开/收起拍摄与验收专项展示页（车载建图/规划、双轮目标与实测轮速、雷达失联急停时序）"
             className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs cursor-pointer transition ${
               ui.showcaseOpen
                 ? 'bg-cyan-500/25 border-cyan-400/60 text-cyan-200 font-bold shadow-md shadow-cyan-500/15'

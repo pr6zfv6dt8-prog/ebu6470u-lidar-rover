@@ -27,6 +27,8 @@ static uint32_t g_seed = 1u;
 static uint32_t g_noise_state = 12345u;
 static bool g_initialized = false;
 static bool g_running = false;
+static bool g_lidar_cut;
+static bool g_lidar_stop;
 static int g_step_count = 0;
 static float g_left_dist = 0.0f;
 static float g_right_dist = 0.0f;
@@ -118,6 +120,7 @@ static void emit_frame(const float *rays, int ray_count, float min_wall, AmrCmd 
     if (abs_gz > g_gz_peak) g_gz_peak = abs_gz;
 
     printf("{\"type\":\"frame\",\"step\":%d,\"t\":%.2f,\"state\":\"%s\",\"run\":%d,"
+           "\"lidar_cut\":%d,\"estop\":%d,"
            "\"pose\":[%.3f,%.3f,%.3f],\"true_pose\":[%.3f,%.3f,%.3f],\"odom\":[%.3f,%.3f,%.3f],"
            "\"goal\":[%.3f,%.3f],\"start\":[%.3f,%.3f],"
            "\"cmd\":[%.3f,%.3f],\"vel\":[%.3f,%.3f],"
@@ -125,6 +128,7 @@ static void emit_frame(const float *rays, int ray_count, float min_wall, AmrCmd 
            "\"gz\":%.1f,\"gpk\":%.1f,\"wd\":[%.3f,%.3f],\"hz\":4850,"
            "\"map_occ\":%u,\"replans\":%u,\"collisions\":%d,\"exit_time_s\":%.2f,\"return_time_s\":%.2f,\"path_idx\":%u,\"path\":[",
            g_step_count, g_mission.t, amr_state_name(g_mission.state), g_running ? 1 : 0,
+           g_lidar_cut ? 1 : 0, g_lidar_stop ? 1 : 0,
            g_mission.pose.x, g_mission.pose.y, g_mission.pose.theta,
            g_robot.x, g_robot.y, g_robot.theta,
            g_odom.x, g_odom.y, g_odom.theta,
@@ -262,7 +266,7 @@ static void step_once(void)
         }
     } else {
         float min_w = sim_min_range(&g_maze, g_robot.x, g_robot.y);
-        emit_frame(rays, STREAM_RAYS, min_w, cmd);
+        emit_frame(rays, g_lidar_cut ? 0 : STREAM_RAYS, min_w, cmd);
     }
 }
 
@@ -318,14 +322,23 @@ int main(void)
                 step_once();
             }
         } else if (strcmp(cmd, "GO") == 0) {
-            g_running = true;
-            printf("{\"type\":\"ack\",\"msg\":\"BT: GO\"}\n");
+            if (!g_lidar_stop) g_running = true;
+            printf("{\"type\":\"ack\",\"msg\":\"%s\"}\n", g_lidar_stop ? "ESTOP: X" : "BT: GO");
             fflush(stdout);
-        } else if (strcmp(cmd, "STOP") == 0) {
+        } else if (strcmp(cmd, "LIDAR_CUT") == 0 || strcmp(cmd, "STOP") == 0) {
+            bool cut = strcmp(cmd, "LIDAR_CUT") == 0;
+            if (cut) g_lidar_cut = g_lidar_stop = true;
+            else if (!g_lidar_cut) g_lidar_stop = false;
             g_running = false;
             g_robot.v = 0.0f;
             g_robot.w = 0.0f;
-            printf("{\"type\":\"ack\",\"msg\":\"BT: STOP\"}\n");
+            printf("{\"type\":\"ack\",\"msg\":\"%s\"}\n", cut ? "BT: LIDAR CUT" :
+                   (g_lidar_cut ? "BT: STOP, LIDAR locked" : "BT: STOP"));
+            fflush(stdout);
+            step_once();
+        } else if (strcmp(cmd, "LIDAR_RESTORE") == 0) {
+            g_lidar_cut = false;
+            printf("{\"type\":\"ack\",\"msg\":\"BT: LIDAR ON\"}\n");
             fflush(stdout);
             step_once();
         } else if (strcmp(cmd, "TOGGLE_WALL") == 0) {

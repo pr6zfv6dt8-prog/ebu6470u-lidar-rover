@@ -58,13 +58,14 @@ port (USART2, 115200), one command per line:
 | Command | Effect |
 | --- | --- |
 | `GO` | start the mission (refused while an emergency stop is latched) |
-| `X` | stop, hold motors, clear a latched emergency stop |
+| `X` | stop motors and clear a latched emergency stop once its LiDAR stream has recovered |
 | `R` | re-seat the run at the current pose |
 | `S x y` | set the start cell centre in metres and reset the pose there |
 | `E x y` | set the exit cell centre in metres |
 | `F <m>` | bench: drive a fixed distance at 0.14 m/s and report the travelled length |
 | `C` | bench: four 400 ms pulses at ±600 permille, prints L+/L-/R+/R- encoder deltas |
-| `K` | toggle the potentiometer speed limit (`knob` telemetry shows raw and permille) |
+| `!` | Fault injection byte. Stop the motors, latch the stop and suspend LiDAR scanning. No line ending required. |
+| `J` | restart scanning after fault injection. Use `X` after fresh scans arrive, then explicitly start a new run. |
 | `M` | toggle telemetry mirroring to the Bluetooth link |
 
 Telemetry line, once per second:
@@ -72,21 +73,22 @@ Telemetry line, once per second:
 ```
 AMR st=TO_EXIT run=1 pose=1.05,1.75,0.02 icp=1 map=214 path=9 scan=24811
     cmd=0.38,0.05 imu=1234/0 lid=482910/412/0 gaps=0 flt=0 rty=0
-    fs=0x00 knob=4095/1000 es=0 e1=1 rst=por
+    fs=0x00 es=0 e1=1 lf=0 rst=por
 ```
 
 `fs` is the fault bitmap, `es` the emergency-stop latch, `e1` whether the PA1
-stop channel was usable at power-up, `rst` the reset cause. A change of `fs`
-also prints a separate `FAULT fs=... was=... es=btn|ext|none` line.
+stop channel was usable at power-up, `lf=1` means the demonstration has stopped
+the LiDAR stream, and `rst` gives the reset cause. A change of `fs` also prints
+`FAULT fs=... was=... es=...`, with `lid_demo` for injection and `lid` for scan timeout.
 
 ### Platform safety
 
 | Item | Detail |
 | --- | --- |
-| Potentiometer | ADC1_IN0 on PA0, 20 ms sampling, 20 permille dead band, off at boot, `K` toggles |
 | Emergency stop | B1 held 1.5 s, plus optional PA1 normally-open button to GND; latched, `X` clears |
+| LiDAR stop | Active navigation latches `fs=0x05` when the last valid sweep is at least 400 ms old. A Bluetooth `!` latches the same stop as soon as the firmware services the request. |
 | Watchdog | IWDG, /32 prescaler, reload 2000, 2.0 s nominal; kicked in the super loop and bench loops |
-| Faults | bit 0 stop, 1 IMU, 2 LiDAR, 3 mission, 4 knob ADC; reported in `fs` and on the OLED |
+| Faults | bit 0 stop, 1 IMU, 2 LiDAR, 3 mission. Reported in `fs` and on the OLED. |
 
 Evidence, the derivation of every value and what is still unverified are in
 `docs/platform.txt`.
@@ -137,10 +139,7 @@ can log a run to CSV for the report.
    right direction, D12/PA6 left PWM, D4/PB5 left direction, E1A PC6 / E1B PC7,
    E2A PA15 / E2B PB3, LiDAR PA9/PA10, IMU and OLED on PB8/PB9, HC-04 on
    PB10/PC11.
-2. The potentiometer (PA0) and the external stop button (PA1) are **not** in that
-   table. PA0/PA1 come from `block2-motor-control/README.md:12-13`; whether this
-   car still carries them is unverified. Keep `K` off and read `e1` before
-   trusting either channel.
+   The optional external stop button uses PA1. Check `e1` at power-up to confirm its input is enabled.
 2. Power the LiDAR from the 5 V rail of the car, not from the ST-Link.
 3. Flash with `UV4 -f final-amr/firmware/MDK-ARM/EBU6470U_AMR.uvprojx`.
 4. Put the robot on the start cell, send `S x y`, send `E x y`, then `GO`.
@@ -152,8 +151,7 @@ can log a run to CSV for the report.
 - `AMR_LEFT_COUNTS_PER_M` / `AMR_RIGHT_COUNTS_PER_M` — push the robot 1.00 m by
   hand and read the counts, or run `F 0.30` on a free floor and measure with a tape.
 - IMU yaw bias — the driver already removes a sampled bias at start-up.
-- Potentiometer: with `K` on, turn the knob and watch `knob=` sweep 0..4095.
-  No movement means the module is not wired; leave `K` off.
+- Rotation X3 has its own firmware, dashboard and wiring instructions on `demo/rotation-x3`.
 - Emergency stop: hold B1 for 1.5 s, expect `es=1` and `ESTOP  X=CLR` on the
   OLED; `X` must clear it. If `e1=0` at boot, the PA1 channel was ignored.
 - Watchdog: after a run, `rst=iwdg` in the telemetry means the previous session

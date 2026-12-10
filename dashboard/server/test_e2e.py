@@ -45,6 +45,37 @@ def main() -> None:
 
         async def ws_flow() -> None:
             async with websockets.connect("ws://127.0.0.1:18765/ws") as ws:
+                async def receive_until(predicate):
+                    async with asyncio.timeout(7.0):
+                        while True:
+                            msg = json.loads(await ws.recv())
+                            if predicate(msg):
+                                return msg
+
+                async def check_lidar_estop(mode):
+                    await ws.send(json.dumps({"action": "dispatch_mission", "sx": 0.35, "sy": 0.35,
+                                              "gx": 1.05, "gy": 0.35, "retain_map": False, "auto_return": False}))
+                    await receive_until(lambda m: m["type"] == "frame" and m.get("source") == mode
+                                        and m.get("run") == 1 and any(abs(v) > 0.02 for v in m["wheel_meas"]))
+                    await ws.send(json.dumps({"action": "set_lidar_demo", "cut": True}))
+                    stopped = await receive_until(lambda m: m["type"] == "frame" and m.get("lidar_cut") == 1)
+                    assert stopped["run"] == 0 and stopped["fs"] == 5 and stopped["estop"] == 1, stopped
+                    assert stopped["wheel_meas"] == [0.0, 0.0] and stopped["wheel_target"] == [0.0, 0.0], stopped
+                    if mode == "sim":
+                        assert stopped["rays"] == [], stopped
+                    await ws.send(json.dumps({"action": "emergency_stop"}))
+                    await receive_until(lambda m: m["type"] == "terminal" and m.get("line") == "BT: STOP, LIDAR locked")
+                    await ws.send(json.dumps({"action": "set_lidar_demo", "cut": False}))
+                    restored = await receive_until(lambda m: m["type"] == "frame" and m.get("lidar_cut") == 0
+                                                   and m.get("estop") == 1)
+                    assert restored["run"] == 0 and restored["pose"] == stopped["pose"], restored
+                    await ws.send(json.dumps({"action": "raw_cmd", "cmd": "G"}))
+                    await receive_until(lambda m: m["type"] == "terminal" and m.get("line") == "ESTOP: X")
+                    await ws.send(json.dumps({"action": "emergency_stop"}))
+                    cleared = await receive_until(lambda m: m["type"] == "frame" and m.get("lidar_cut") == 0
+                                                  and m.get("estop") == 0)
+                    assert cleared["run"] == 0 and cleared["fs"] == 0, cleared
+
                 seen = set()
                 for _ in range(4):
                     msg = json.loads(await asyncio.wait_for(ws.recv(), 8.0))
@@ -94,6 +125,7 @@ def main() -> None:
                         got_alert = True
                         break
                 assert got_alert, "Emergency stop alert missing"
+                await check_lidar_estop("sim")
 
                 # --- Part 2: Live-mode Mock Rover regression (1Hz AMR + L36 + Auto-map on DONE + Passive Silence) ---
                 await ws.send(json.dumps({"action": "set_mode", "mode": "live"}))
@@ -149,6 +181,7 @@ def main() -> None:
                     got_stm32_map_src,
                     got_wheel_speeds,
                 )
+                await check_lidar_estop("live")
 
                 # Verify potentiometer knob reading (`K` toggle + `KNOB 2048` live sync)
                 await ws.send(json.dumps({"action": "raw_cmd", "cmd": "K"}))

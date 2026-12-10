@@ -12,6 +12,7 @@
 static char ring[BT_RING];
 static volatile unsigned head;
 static volatile unsigned tail;
+static volatile bool lidar_cut_requested;
 static char tx_ring[BT_TX_RING];
 static volatile unsigned tx_head;
 static volatile unsigned tx_tail;
@@ -22,6 +23,19 @@ static AmrBtCommand pending;
 static float pending_x;
 static float pending_y;
 static float pending_z;
+
+static void receive_byte(char c, uint32_t status)
+{
+    unsigned next = (head + 1u) % BT_RING;
+
+    /* Fault injection bypasses the command queue, including when it is full. */
+    if (c == '!' && !(status & (USART_SR_FE | USART_SR_NE | USART_SR_PE))) {
+        lidar_cut_requested = true;
+    } else if (next != tail) {
+        ring[head] = c;
+        head = next;
+    }
+}
 
 static void usart3_init(void)
 {
@@ -49,12 +63,7 @@ void USART3_IRQHandler(void)
     uint32_t status = USART3->SR;
 
     if (status & USART_SR_RXNE) {
-        char c = (char)(USART3->DR & 0xFFu);
-        unsigned next = (head + 1u) % BT_RING;
-        if (next != tail) {
-            ring[head] = c;
-            head = next;
-        }
+        receive_byte((char)(USART3->DR & 0xFFu), status);
     }
     if (status & (USART_SR_ORE | USART_SR_FE | USART_SR_NE)) {
         (void)USART3->DR;
@@ -104,15 +113,12 @@ void amr_cmd_init_vcp(void)
 
 void USART2_IRQHandler(void)
 {
-    if (USART2->SR & USART_SR_RXNE) {
-        char c = (char)(USART2->DR & 0xFFu);
-        unsigned next = (head + 1u) % BT_RING;
-        if (next != tail) {
-            ring[head] = c;
-            head = next;
-        }
+    uint32_t status = USART2->SR;
+
+    if (status & USART_SR_RXNE) {
+        receive_byte((char)(USART2->DR & 0xFFu), status);
     }
-    if (USART2->SR & (USART_SR_ORE | USART_SR_FE | USART_SR_NE)) {
+    if (status & (USART_SR_ORE | USART_SR_FE | USART_SR_NE)) {
         (void)USART2->DR;
     }
 }
@@ -233,8 +239,8 @@ static void handle_line(const char *text)
         pending = AMR_BT_CAL;
     } else if ((text[0] == 'P' || text[0] == 'p') && parse_pair(text + 1, &pending_x, &pending_y)) {
         pending = AMR_BT_PULSE;
-    } else if (text[0] == 'K' || text[0] == 'k') {
-        pending = AMR_BT_KNOB;
+    } else if (text[0] == 'J' && text[1] == '\0') {
+        pending = AMR_BT_LIDAR_RESTORE;
     } else if (text[0] == 'D' || text[0] == 'd') {
         pending = AMR_BT_DUMP;
     } else if (text[0] == 'Q' || text[0] == 'q') {
@@ -256,6 +262,18 @@ static void handle_line(const char *text)
     } else if (text[0] == '?') {
         amr_bt_write_async("OK\r\n");
     }
+}
+
+bool amr_bt_take_lidar_cut(void)
+{
+    uint32_t mask = __get_PRIMASK();
+    bool requested;
+
+    __disable_irq();
+    requested = lidar_cut_requested;
+    lidar_cut_requested = false;
+    __set_PRIMASK(mask);
+    return requested;
 }
 
 AmrBtCommand amr_bt_poll(float *x, float *y, float *z)

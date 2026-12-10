@@ -78,24 +78,31 @@ void amr_safety_step(uint32_t now)
     }
 }
 
-void amr_safety_health(bool imu_ok, bool lidar_ok, bool mission_fault, bool knob_ok)
+void amr_safety_health(bool imu_ok, bool lidar_ok, bool mission_fault)
 {
     live = 0;
     if (!imu_ok) live |= AMR_FAULT_IMU;
     if (!lidar_ok) live |= AMR_FAULT_LIDAR;
     if (mission_fault) live |= AMR_FAULT_MISSION;
-    if (!knob_ok) live |= AMR_FAULT_KNOB;
 }
 
 uint16_t amr_fault_bits(void) { return (uint16_t)(latched | live); }
 
 bool amr_estop_latched(void) { return (latched & AMR_FAULT_ESTOP) != 0u; }
+bool amr_lidar_stop_latched(void) { return (latched & AMR_FAULT_LIDAR) != 0u; }
+
+void amr_estop_lidar(bool simulated)
+{
+    latched |= AMR_FAULT_ESTOP | AMR_FAULT_LIDAR;
+    latch_source = simulated ? "lid_demo" : "lid";
+}
 
 bool amr_estop_ext_present(void) { return ext_present; }
 
 void amr_estop_clear(void)
 {
-    latched &= (uint16_t)~AMR_FAULT_ESTOP;
+    latched = 0;
+    latch_source = "none";
     button_held = false;
     button_since = 0;
     ext_held = false;

@@ -194,6 +194,7 @@ def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
         "knob_raw": knob_raw,
         "knob_permille": knob_permille,
         "estop": int(kv.get("es", "0")),
+        "lidar_cut": None if "lf" not in kv else int(kv["lf"]),
         "hz": int(kv.get("hz", "0")),
         "iz_ms": int(kv.get("iz", "0")),
         "oz_ms": int(kv.get("oz", "0")),
@@ -434,6 +435,8 @@ class RoverHub:
                 await self.broadcast(msg, record=True)
         elif mtype == "ack":
             ack_text = msg.get("msg", "")
+            if ack_text == "BT: GO":
+                self.sim_running = True
             if ack_text.startswith("BT: START"):
                 self.sim_prev_wd = None
                 self.sim_prev_t = None
@@ -454,8 +457,8 @@ class RoverHub:
                 self.sim_lid_scans = 100
             msg["lid_scans"] = self.sim_lid_scans
             msg["path_len"] = len(msg.get("path", []))
-            msg["fs"] = self.sim_fault_latched
-            msg["fs_hex"] = f"0x{self.sim_fault_latched:02x}"
+            msg["fs"] = self.sim_fault_latched | (0x05 if msg.get("estop") else 0)
+            msg["fs_hex"] = f"0x{msg['fs']:02x}"
             msg["rst"] = "sim"
             msg["knob_raw"] = self.knob_raw if self.knob_enabled else 4095
             msg["knob_permille"] = self.knob_permille if self.knob_enabled else 1000
@@ -1047,6 +1050,7 @@ class RoverHub:
                 "knob_permille": amr["knob_permille"],
                 "knob_enabled": self.knob_enabled,
                 "estop": amr["estop"],
+                "lidar_cut": amr["lidar_cut"],
                 "rst": amr["rst"],
                 "exit_time_s": amr["exit_time_s"],
                 "return_time_s": amr["return_time_s"],
@@ -1336,6 +1340,22 @@ class RoverHub:
             }
         )
         await self.broadcast({"type": "handshake", "stage": "stopped", "detail": reason})
+
+    async def set_lidar_demo(self, cut: bool) -> None:
+        if self.mode not in ("live", "sim"):
+            return
+        if cut:
+            if self.seq_task and not self.seq_task.done():
+                self.seq_task.cancel()
+            self.pending_return_xy = None
+        cmd = "!" if cut else "J"
+        if self.mode == "live":
+            if not self._write_serial_raw(cmd):
+                await self.broadcast({"type": "guard_alert", "reason": "蓝牙命令发送失败，请检查连接", "ts": time.strftime("%H:%M:%S")})
+                return
+        else:
+            await self._send_sim_cmd("LIDAR_CUT" if cut else "LIDAR_RESTORE")
+        await self.broadcast({"type": "terminal", "dir": "tx", "line": cmd}, record=True)
 
     async def _check_guardrail(self, frame: Dict[str, Any]) -> None:
         if not self.guard.get("enabled") or frame.get("run") != 1:
@@ -1770,6 +1790,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             elif action == "emergency_stop":
                 await hub.emergency_stop(str(msg.get("reason", "手动按下急停 (X)")))
 
+            elif action == "set_lidar_demo":
+                await hub.set_lidar_demo(msg.get("cut") is True)
+
             elif action == "raw_cmd":
                 cmd_str = str(msg.get("cmd", "")).strip()
                 if cmd_str:
@@ -1780,8 +1803,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                         if cmd_str == "X":
                             await hub.emergency_stop("手动停车 (X)")
                         elif cmd_str == "G":
-                            await hub.send_command_wait_ack("G", "BT: GO")
-                            hub.sim_running = True
+                            await hub._send_sim_cmd("GO")
                         elif cmd_str.upper() == "K":
                             hub.knob_enabled = not hub.knob_enabled
                             if hub.knob_raw == 0:

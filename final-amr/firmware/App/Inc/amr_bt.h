@@ -22,7 +22,7 @@ typedef enum {
     AMR_BT_VIEW,
     AMR_BT_CAL,
     AMR_BT_PULSE,
-    AMR_BT_KNOB,
+    AMR_BT_LIDAR_RESTORE,
     AMR_BT_DUMP,
     AMR_BT_MAPBT,
     AMR_BT_QPUSH,
@@ -38,6 +38,7 @@ void amr_cmd_init_vcp(void);
 
 /* Drain the receiver, return one command per call (AMR_BT_NONE when idle). */
 AmrBtCommand amr_bt_poll(float *x, float *y, float *z);
+bool amr_bt_take_lidar_cut(void);
 
 void amr_bt_write(const char *text);
 void amr_bt_write_async(const char *text);

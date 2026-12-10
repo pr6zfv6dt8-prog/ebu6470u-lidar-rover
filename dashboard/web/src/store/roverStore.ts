@@ -56,6 +56,7 @@ export interface RoverFrame {
   wd_delta?: [number, number];
   wheel_target?: [number, number];
   wheel_meas?: [number, number];
+  lidar_cut?: number | null;
   knob_raw?: number;
   knob_permille?: number;
   knob_enabled?: boolean;

@@ -1,41 +1,14 @@
-EBU6470U final-amr 平台层说明（电位器 / 急停 / IWDG / 故障上报）
-更新：2026-12-06
+EBU6470U final-amr 平台层说明（急停 / IWDG / 故障上报）
+更新：2026-12-11
 适用：final-amr/firmware，target EBU6470U_AMR_F446RE
 
+一、蓝牙急停与雷达失联
 
-一、电位器 ADC 调速（amr_knob.c / amr_knob.h）
-
-1. 引脚与配置的仓库依据
-   - PA0 = ADC1_IN0，12 位，单次转换，软件触发，480 周期采样
-     出处 block2-motor-control/Bsp/Src/adc_knob.c:17-20（PA0 设为 GPIO_MODE_ANALOG）
-     出处 block2-motor-control/Bsp/Src/adc_knob.c:21-37（ADC1、ADC_RESOLUTION_12B、
-           ADC_CHANNEL_0、ADC_SAMPLETIME_144CYCLES）
-   - 接线：block2-motor-control/README.md:12 “PA0（A0）| Rotation X3 OT1 | 旋钮输入”
-     供电：block2-motor-control/README.md:17 “旋钮模块由 NUCLEO 的 3.3 V 供电”
-   - 映射与死区：block2-motor-control/App/Src/control_core.c:3-9
-           （raw*1000/4095，四舍五入；≤APP_ZERO_DEADBAND 记 0）
-     死区数值：block2-motor-control/App/Inc/app_config.h:17（APP_ZERO_DEADBAND=20）
-     采样周期：block2-motor-control/App/Inc/app_config.h:13（APP_ADC_INTERVAL_MS=10）
-
-2. 本工程实现
-   - 20 ms 轮询一次，8 点滑动平均，死区 20‰，与 block2 的算法一致
-   - 默认关闭（上电 scale=1.0），命令 K 切换；关闭时轮速上限不受影响
-   - 开启后轮速上限按 cap = AMR_MAX_WHEEL_MPS * amr_knob_scale() 缩放，
-     只在 control_step() 的轮速限幅处生效；mission 内部的规划速度不变
-   - 台架指令 F（定距直行）与 C（四象限脉冲）不经过旋钮，
-     标定必须在固定速度下做，否则距离与计数不可比
-
-3. 为什么默认关闭
-   PA0 若悬空，模拟输入读数随机，若默认开启会把轮速上限随机压低甚至置零。
-   实车当前是否仍接旋钮模块未知：Block 4 的接线表
-   （block4-rtos-navigation/wiring.md:5-15）没有 PA0 条目。
-
-4. 待验证（必须实测后才可写进结论）
-   - 发 K，转旋钮，看遥测 knob= 的 raw 是否在 0..4095 之间连续变化：
-     变化 = 旋钮已接；不动 = 未接或接错，保持 K off
-   - block2-motor-control/README.md:36 只记录了当时实车“速度可以随旋钮改变”，
-     不能证明这台车现在仍接旋钮
-
+   从验收展示页发送 ! 后，主板先停止电机输出，再停止雷达扫描。
+   自主行驶时，最近一次有效整圈扫描满 400 ms 仍未更新，也会锁存停车。
+   锁存上报 fs=0x05、es=1、run=0。演示断流期间 lf=1。
+   发送 J 恢复雷达扫描，收到新扫描后发送 X 解除锁存，再手动启动新任务。
+   Rotation X3 调速及接线说明在 demo/rotation-x3 分支。
 
 二、急停（amr_safety.c / amr_safety.h）
 
@@ -56,8 +29,8 @@ EBU6470U final-amr 平台层说明（电位器 / 急停 / IWDG / 故障上报）
    若 PA1 平时为高、被外部拉低，则正常锁存，FAULT 行打印 es=ext，可据此判断接线。
 
 4. 锁存语义
-   - 锁存后：started=false、电机 hold、GO 被拒绝并回 "ESTOP: send X first"
-   - 解除只认 X 命令，回 "BT: STOP, ESTOP cleared"；R 不复位急停
+   - 锁存后：started=false、电机 hold、GO 被拒绝并回 "ESTOP: X"
+   - 解除只认 X 命令，回 "BT: STOP, cleared"；R 不复位急停
    - 遥测 es=1/0；OLED 第 8 行显示 "ESTOP  X=CLR"
    - control_step() 在按键消抖之前就检查锁存，锁存期间不会出现单周期电机脉冲
 
@@ -96,23 +69,22 @@ EBU6470U final-amr 平台层说明（电位器 / 急停 / IWDG / 故障上报）
 四、故障状态上报
 
 1. 位定义（amr_safety.h）
-   0x01 ESTOP    急停锁存（按键长按或 PA1 外接按钮）
+   0x01 ESTOP    急停锁存（按键、PA1 或雷达失联）
    0x02 IMU      500 ms 内没有新的 IMU 样本
-   0x04 LIDAR    3000 ms 内没有新的雷达字节（雷达自带 1.2→2.4→4 s 重启退避，3 s 判据在其之后）
+   0x04 LIDAR    雷达断流、行驶中有效扫描超时，或 3000 ms 无新字节
    0x08 MISSION  mission.state == AMR_STATE_FAULT（连续 2 s 无路可走）
-   0x10 KNOB     ADC 转换等待 EOC 超时
 
 2. 遥测（每秒一行，新增字段追加在原行尾）
    AMR st=TO_EXIT run=1 pose=1.05,1.75,0.02 icp=1 map=214 path=9 scan=24811
        cmd=0.38,0.05 imu=1234/0 lid=482910/412/0 gaps=0 flt=0 rty=0
-       fs=0x00 knob=4095/1000 es=0 e1=1 rst=por
-   fs=0x%02x 故障位图，knob=<raw>/<permille>，es=急停锁存，e1=PA1 通道可用，rst=复位原因
+       fs=0x00 es=0 e1=1 lf=0 rst=por
+   fs=0x%02x 故障位图，es=急停锁存，e1=PA1 通道可用，lf=演示断流，rst=复位原因
 
 3. 位图变化时额外打印一行
    FAULT fs=0x02 was=0x00 es=none
 
 4. OLED 第 8 行优先级
-   ESTOP  >  FAULT  >  RUN  >  IDLE
+   LIDAR STOP  >  ESTOP  >  FAULT  >  RUN  >  IDLE
 
 5. 上位机兼容性
    amr_monitor.py 按 key=value 逐 token 解析（第 19-27 行），新增字段不影响旧字段，
@@ -121,10 +93,4 @@ EBU6470U final-amr 平台层说明（电位器 / 急停 / IWDG / 故障上报）
 
 五、编译与验证状态
 
-- 2026-12-06 用 Keil 5.36 / AC5 编译通过：0 Error, 0 Warning
-  Program Size: Code=23656 RO-data=1256 RW-data=220 ZI-data=39860
-- 本轮改动尚未烧录：车被线缆抻住、蓝牙供电未定位，运动相关验证全部推迟
-- 不依赖实车即可确认的部分：编译通过、寄存器序列与 block2 一致、
-  看门狗超时算式、遥测字段与上位机解析兼容
-- 依赖实车才能确认的部分（待验证）：旋钮是否接、PA1 按钮是否接、
-  长按 B1 是否按预期锁存、IWDG 是否真的在 2 s 量级复位
+- 固件可用 Keil / AC5 编译。实车需核对雷达断流时的停车、扫描恢复与解锁。

@@ -12,10 +12,12 @@
 
 void amr_safety_init(void);
 void amr_safety_step(uint32_t now);
-void amr_safety_health(bool imu_ok, bool lidar_ok, bool mission_fault, bool knob_ok);
+void amr_safety_health(bool imu_ok, bool lidar_ok, bool mission_fault);
 uint16_t amr_fault_bits(void);
 
 bool amr_estop_latched(void);
+bool amr_lidar_stop_latched(void);
+void amr_estop_lidar(bool simulated);
 void amr_estop_clear(void);
 const char *amr_estop_source(void);
 bool amr_estop_ext_present(void);

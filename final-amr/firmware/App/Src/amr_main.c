@@ -2,7 +2,6 @@
 #include "amr_bt.h"
 #include "amr_config.h"
 #include "amr_i2c.h"
-#include "amr_knob.h"
 #include "amr_lidar.h"
 #include "amr_oled.h"
 #include "amr_safety.h"
@@ -57,6 +56,7 @@ static uint16_t previous_scan_angle;
 static bool sweep_started;
 static bool sweep_available;
 static bool sweep_has_return;
+static bool lidar_cut;
 static uint32_t front_sample_at;
 static uint32_t front_obstacle_at;
 static uint32_t front_below_min_count;
@@ -425,23 +425,47 @@ static void drive_sample(uint32_t now)
     {
         float left = cmd.v - cmd.w * AMR_WHEEL_BASE_M * 0.5f;
         float right = cmd.v + cmd.w * AMR_WHEEL_BASE_M * 0.5f;
-        float cap = AMR_MAX_WHEEL_MPS * amr_knob_scale();
+        float cap = AMR_MAX_WHEEL_MPS;
         left = amr_clampf(left, -cap, cap);
         right = amr_clampf(right, -cap, cap);
         amr_motor_set_dt(left, right, dl / dt, dr / dt, dt);
     }
 }
 
-static void service_sensors(uint32_t now)
+static void service_stop(uint32_t now)
 {
-    amr_wdg_kick();
+    bool cut_requested = amr_bt_take_lidar_cut();
+
     amr_safety_step(now);
+    if (cut_requested || (started && mission.state != AMR_STATE_DONE &&
+                          mission.state != AMR_STATE_FAULT && !recent_sweep(now))) {
+        amr_estop_lidar(cut_requested);
+    }
     if (amr_estop_latched()) {
         started = false;
         nav_cmd = (AmrCmd){ 0.0f, 0.0f };
+        mission.last_cmd = nav_cmd;
+        nav_v_ramp = 0.0f;
         nav_yaw_trim = 0.0f;
         amr_motor_hold();
     }
+    if (cut_requested && !lidar_cut) {
+        lidar_cut = true;
+        sweep_available = false;
+        sweep_started = false;
+        front_sample_seen = front_obstacle_seen = false;
+        front_obstacle_hits = 0u;
+        for (int i = 0; i < SCAN_BINS; ++i) scan_range[i] = 0.0f;
+        map_pend_n = map_pend_i = 0;
+        amr_lidar_stop();
+        amr_vcp_write("BT: LIDAR CUT\r\n");
+    }
+}
+
+static void service_sensors(uint32_t now)
+{
+    amr_wdg_kick();
+    service_stop(now);
     if (!imu_configured) {
         if ((int32_t)(now - imu_resume_at) >= 0) imu_step();
     } else if ((int32_t)(now - imu_due) >= 0) {
@@ -548,7 +572,7 @@ static void control_step(float dt)
         amr_mission_set_odom(&mission, &odom_pose);
         return;
     }
-    if (button && !previous_button) {
+    if (button && !previous_button && (started || recent_sweep(HAL_GetTick()))) {
         started = !started;
         if (!started) {
             nav_cmd = (AmrCmd){ 0.0f, 0.0f };
@@ -611,6 +635,7 @@ static void bench_drive(float metres)
         uint32_t tick = HAL_GetTick();
         float dl, dr, step, err, w, left, right, dt, limit, rel;
 
+        service_stop(tick);
         if (amr_estop_latched()) break;
         amr_wdg_kick();
         amr_lidar_poll(lidar_point, NULL);
@@ -671,6 +696,7 @@ static void bench_turn(float degrees)
         uint32_t tick = HAL_GetTick();
         float dl, dr, dt, remain, w, w_meas, taper, left, right, theta_now;
 
+        service_stop(tick);
         if (amr_estop_latched()) break;
         amr_wdg_kick();
         amr_lidar_poll(lidar_point, NULL);
@@ -777,7 +803,9 @@ static void bench_pulse(int left_duty, int right_duty, unsigned ms)
 {
     unsigned elapsed = 0;
 
-    while (elapsed < ms && !amr_estop_latched()) {
+    while (elapsed < ms) {
+        service_stop(HAL_GetTick());
+        if (amr_estop_latched()) break;
         amr_motor_raw(left_duty, right_duty);
         HAL_Delay(10);
         amr_wdg_kick();
@@ -857,7 +885,7 @@ static void report(void)
                    "glo=%d gd=%u "
                    "scan=%lu "
                    "cmd=%.2f,%.2f imu=%lu/%lu gz=%.1f gpk=%.1f bad=%lu lid=%lu/%lu/%lu gaps=%lu flt=%lu rty=%lu "
-                   "fs=0x%02x knob=%u/%u es=%d e1=%d hz=%lu oz=%lu iz=%lu sk=%lu mp=%lu rb=%lu "
+                   "fs=0x%02x es=%d e1=%d lf=%d hz=%lu oz=%lu iz=%lu sk=%lu mp=%lu rb=%lu "
                    "wd=%.3f,%.3f rst=%s et=%.1f rt=%.1f\r\n",
                    amr_state_name(mission.state), started ? 1 : 0,
                    pose.x, pose.y, pose.theta, mission.icp.valid ? 1 : 0,
@@ -875,8 +903,9 @@ static void report(void)
                    (unsigned long)amr_lidar_stats.gaps,
                    (unsigned long)amr_lidar_stats.faults,
                    (unsigned long)amr_lidar_stats.restarts,
-                   faults, amr_knob_raw(), amr_knob_permille(),
+                   faults,
                    amr_estop_latched() ? 1 : 0, amr_estop_ext_present() ? 1 : 0,
+                   lidar_cut ? 1 : 0,
                    (unsigned long)(dbg_loops - dbg_loops_last),
                    (unsigned long)dbg_oled_ms, (unsigned long)dbg_int_ms,
                    (unsigned long)dbg_scan_ms, (unsigned long)dbg_map_ms,
@@ -904,7 +933,9 @@ static void oled_status(void)
     amr_oled_value(4, "H ", mission.pose.theta, 2);
     amr_oled_value(5, "LID ", (float)amr_lidar_stats.scans, 0);
     amr_oled_value(6, "MAP ", (float)amr_map_occupied_count(&mission.map), 0);
-    if (amr_estop_latched()) {
+    if (amr_lidar_stop_latched()) {
+        amr_oled_text(7, "LIDAR STOP");
+    } else if (amr_estop_latched()) {
         amr_oled_text(7, "ESTOP  X=CLR");
     } else if (amr_fault_bits() != 0u) {
         amr_oled_text(7, "FAULT  SEE VCP");
@@ -962,7 +993,6 @@ int main(void)
     amr_bt_init();
     amr_cmd_init_vcp();
     (void)amr_oled_init();
-    amr_knob_init();
     amr_safety_init();
 
     mission_restart(START_X, START_Y, 0.0f, goal_x, goal_y);
@@ -985,7 +1015,6 @@ int main(void)
         uint32_t now = HAL_GetTick();
         float cx = 0.0f, cy = 0.0f, cz = 0.0f;
 
-        amr_knob_step(now);
         service_sensors(now);
 
         if ((uint32_t)imu_samples != imu_seen_samples) {
@@ -997,14 +1026,17 @@ int main(void)
             lidar_alive_at = now;
         }
         amr_safety_health((uint32_t)(now - imu_alive_at) < 500u,
-                          (uint32_t)(now - lidar_alive_at) < 3000u,
-                          mission.state == AMR_STATE_FAULT,
-                          amr_knob_errors() == 0u);
+                          !lidar_cut && (uint32_t)(now - lidar_alive_at) < 3000u,
+                          mission.state == AMR_STATE_FAULT);
 
         switch (amr_bt_poll(&cx, &cy, &cz)) {
         case AMR_BT_GO:
             if (amr_estop_latched()) {
                 amr_vcp_write("ESTOP: X\r\n");
+                break;
+            }
+            if (!recent_sweep(HAL_GetTick())) {
+                amr_vcp_write("LIDAR: WAIT SCAN\r\n");
                 break;
             }
             started = true;
@@ -1015,6 +1047,10 @@ int main(void)
             nav_cmd = (AmrCmd){ 0.0f, 0.0f };
             nav_yaw_trim = 0.0f;
             amr_motor_hold();
+            if (amr_lidar_stop_latched() && !recent_sweep(HAL_GetTick())) {
+                amr_vcp_write("BT: STOP, LIDAR locked\r\n");
+                break;
+            }
             if (amr_estop_latched()) {
                 amr_estop_clear();
                 amr_vcp_write("BT: STOP, cleared\r\n");
@@ -1085,11 +1121,10 @@ int main(void)
             bench_duty((int)cx, (int)cy, 1200);
             drive_resync();
             break;
-        case AMR_BT_KNOB:
-            amr_knob_set_enabled(!amr_knob_enabled());
-            amr_vcp_printf("BT: KNOB %s raw=%u permille=%u\r\n",
-                           amr_knob_enabled() ? "on" : "off",
-                           amr_knob_raw(), amr_knob_permille());
+        case AMR_BT_LIDAR_RESTORE:
+            if (lidar_cut && amr_lidar_start()) lidar_cut = false;
+            if (lidar_cut) amr_lidar_stop();
+            amr_vcp_write(lidar_cut ? "BT: LIDAR RETRY\r\n" : "BT: LIDAR ON\r\n");
             break;
         case AMR_BT_DUMP:
             dump_mirror = amr_bt_mirror();
@@ -1217,7 +1252,7 @@ int main(void)
 
         {
             static uint32_t rays_due;
-            if (sweep_available && bt_map_row < 0 && dump_row < 0 &&
+            if (recent_sweep(now) && bt_map_row < 0 && dump_row < 0 &&
                 (int32_t)(now - rays_due) >= 0) {
                 rays_due = now + 650u;
                 if (amr_bt_tx_free() > 400u) {
