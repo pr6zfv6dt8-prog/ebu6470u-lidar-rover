@@ -454,26 +454,40 @@ class RoverWorldStore {
     const dt = Math.min(0.05, Math.max(0, (nowMs - this.lastSmoothStepMs) / 1000));
     this.lastSmoothStepMs = nowMs;
 
-    // Extrapolate smoothly with last known cmd velocity for up to 1.15s after a 1 Hz packet
-    const ageS = (nowMs - this.lastFrameRecvMs) / 1000;
-    const v = f.run === 1 && ageS < 1.15 ? f.cmd[0] : 0;
-    const w = f.run === 1 && ageS < 1.15 ? f.cmd[1] : 0;
+    // Soft-bounded dead-reckoning (asymptotically capped at 0.35s) prevents overshoot & snap-back on turns/stops
+    const ageS = Math.max(0, (nowMs - this.lastFrameRecvMs) / 1000);
+    const v = f.run === 1 && ageS < 1.25 ? f.cmd[0] : 0;
+    const w = f.run === 1 && ageS < 1.25 ? f.cmd[1] : 0;
 
-    // Target pose predicted from latest authoritative packet + elapsed time
-    const predDt = f.run === 1 ? Math.min(1.15, Math.max(0, ageS)) : 0;
+    const predDt = f.run === 1 ? 0.35 * (1 - Math.exp(-ageS / 0.35)) : 0;
     const predTh = raw[2] + w * predDt;
     const midTh = raw[2] + 0.5 * w * predDt;
     const targetX = raw[0] + v * Math.cos(midTh) * predDt;
     const targetY = raw[1] + v * Math.sin(midTh) * predDt;
 
-    // Exponential convergence toward predicted pose (smoothly removes 1 Hz jumps)
-    const alpha = 1 - Math.exp(-8.5 * dt);
+    // Smooth critically-damped chase toward predicted pose
+    const posAlpha = 1 - Math.exp(-4.8 * dt);
+    const yawAlpha = 1 - Math.exp(-5.8 * dt);
     const dTh = Math.atan2(Math.sin(predTh - this.smoothPose[2]), Math.cos(predTh - this.smoothPose[2]));
-    this.smoothPose = [
-      this.smoothPose[0] + (targetX - this.smoothPose[0]) * alpha,
-      this.smoothPose[1] + (targetY - this.smoothPose[1]) * alpha,
-      Math.atan2(Math.sin(this.smoothPose[2] + dTh * alpha), Math.cos(this.smoothPose[2] + dTh * alpha)),
-    ];
+    const nextX = this.smoothPose[0] + (targetX - this.smoothPose[0]) * posAlpha;
+    const nextY = this.smoothPose[1] + (targetY - this.smoothPose[1]) * posAlpha;
+    const nextTh = Math.atan2(
+      Math.sin(this.smoothPose[2] + dTh * yawAlpha),
+      Math.cos(this.smoothPose[2] + dTh * yawAlpha)
+    );
+    this.smoothPose = [nextX, nextY, nextTh];
+
+    // Continuously grow smooth trail directly behind the interpolated rover in Live mode
+    const lastTr = this.trail[this.trail.length - 1];
+    if (!lastTr) {
+      this.trail.push([nextX, nextY]);
+    } else {
+      const segD = Math.hypot(nextX - lastTr[0], nextY - lastTr[1]);
+      if (segD >= 0.025 && segD < 0.75) {
+        this.trail.push([nextX, nextY]);
+        if (this.trail.length > 1600) this.trail.shift();
+      }
+    }
     return this.smoothPose;
   }
 
@@ -636,8 +650,8 @@ class RoverWorldStore {
           this.seenLidar36InSession = true;
           this.liveRays = msg.rays;
           this.liveRayMode = 'live36';
-          const pose = this.ui.latestFrame?.pose;
-          if (pose) this.pushLaserHits(pose, msg.rays);
+          const pose = this.getDisplayPose(performance.now());
+          this.pushLaserHits(pose, msg.rays);
         }
         break;
       }
@@ -770,10 +784,13 @@ class RoverWorldStore {
           }
           this.lastPoseForDist = [p[0], p[1]];
 
-          const last = this.trail[this.trail.length - 1];
-          if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) >= 0.025) {
-            this.trail.push([p[0], p[1]]);
-            if (this.trail.length > 1600) this.trail.shift();
+          // In Live mode trail is grown smoothly inside getDisplayPose(); only seed initial point here
+          if (this.ui.mode !== 'live' || this.trail.length === 0) {
+            const last = this.trail[this.trail.length - 1];
+            if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) >= 0.025) {
+              this.trail.push([p[0], p[1]]);
+              if (this.trail.length > 1600) this.trail.shift();
+            }
           }
         }
         if (Array.isArray(frame.rays) && frame.rays.length > 0) {
