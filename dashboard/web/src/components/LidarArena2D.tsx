@@ -382,18 +382,20 @@ export const LidarArena2D: React.FC<{ compact?: boolean }> = ({ compact = false 
         ctx.restore();
       }
 
-      // 7. Historical Motion Trail
-      if (roverStore.trail.length > 1) {
+      // 7. Historical Motion Trail (anchored cleanly to live interpolated rover center)
+      if (roverStore.trail.length >= 1) {
         ctx.save();
-        ctx.strokeStyle = 'rgba(16, 185, 129, 0.82)';
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.85)';
         ctx.lineWidth = 2.4;
         ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
         ctx.beginPath();
         roverStore.trail.forEach(([tx, ty], i) => {
           const [px, py] = toPx(tx, ty);
           if (i === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         });
+        ctx.lineTo(rpx, rpy);
         ctx.stroke();
         ctx.restore();
       }

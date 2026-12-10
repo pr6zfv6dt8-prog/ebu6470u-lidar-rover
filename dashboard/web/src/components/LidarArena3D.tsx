@@ -421,7 +421,7 @@ export const LidarArena3D: React.FC<{ compact?: boolean }> = ({ compact = false 
     const keyLight = new THREE.DirectionalLight(0xf8fafc, 1.85);
     keyLight.position.set(4.6, 6.2, 2.8);
     keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(2048, 2048);
+    keyLight.shadow.mapSize.set(1024, 1024);
     keyLight.shadow.camera.near = 0.5;
     keyLight.shadow.camera.far = 16;
     keyLight.shadow.camera.left = -3.4;
@@ -1093,14 +1093,21 @@ export const LidarArena3D: React.FC<{ compact?: boolean }> = ({ compact = false 
       }
 
       const tr = roverStore.trail;
-      const trLen = Math.min(tr.length, MAX_TRAIL_PTS);
+      const trLen = Math.min(tr.length, MAX_TRAIL_PTS - 1);
       for (let i = 0; i < trLen; i++) {
         trailLine.arr[i * 3] = tr[i][0];
         trailLine.arr[i * 3 + 1] = 0.02;
         trailLine.arr[i * 3 + 2] = -tr[i][1];
       }
-      trailLine.geo.attributes.position.needsUpdate = true;
-      trailLine.geo.setDrawRange(0, trLen);
+      if (trLen >= 1) {
+        trailLine.arr[trLen * 3] = rx;
+        trailLine.arr[trLen * 3 + 1] = 0.02;
+        trailLine.arr[trLen * 3 + 2] = -ry;
+        trailLine.geo.attributes.position.needsUpdate = true;
+        trailLine.geo.setDrawRange(0, trLen + 1);
+      } else {
+        trailLine.geo.setDrawRange(0, 0);
+      }
 
       const rp = roverStore.referencePath;
       const rpLen = Math.min(rp.length, MAX_TRAIL_PTS);

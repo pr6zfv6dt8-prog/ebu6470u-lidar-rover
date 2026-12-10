@@ -8,14 +8,19 @@ export const TelemetryCharts: React.FC = () => {
   const ui = useRoverUi();
 
   useEffect(() => {
-    let raf = 0;
+    let timerId = 0;
+    let lastKey = '';
 
     const paint = () => {
       const data = roverStore.telemetry;
-      drawGyro(gyroRef.current, data);
-      drawWheels(wheelRef.current, data);
-      drawHz(hzRef.current, data);
-      raf = requestAnimationFrame(paint);
+      const last = data[data.length - 1];
+      const key = `${data.length}:${last?.t ?? -1}:${last?.gz ?? 0}:${last?.hz ?? 0}:${gyroRef.current?.clientWidth ?? 0}`;
+      if (key !== lastKey) {
+        lastKey = key;
+        drawGyro(gyroRef.current, data);
+        drawWheels(wheelRef.current, data);
+        drawHz(hzRef.current, data);
+      }
     };
 
     const prep = (c: HTMLCanvasElement | null): CanvasRenderingContext2D | null => {
@@ -135,8 +140,9 @@ export const TelemetryCharts: React.FC = () => {
       ctx.stroke();
     };
 
-    raf = requestAnimationFrame(paint);
-    return () => cancelAnimationFrame(raf);
+    paint();
+    timerId = window.setInterval(paint, 80);
+    return () => window.clearInterval(timerId);
   }, []);
 
   const f = ui.latestFrame;
