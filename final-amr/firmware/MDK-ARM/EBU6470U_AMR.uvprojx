@@ -422,6 +422,11 @@
               <FilePath>..\App\Src\amr_oled.c</FilePath>
             </File>
             <File>
+              <FileName>amr_rtos.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\App\Src\amr_rtos.c</FilePath>
+            </File>
+            <File>
               <FileName>amr_lidar.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\App\Src\amr_lidar.c</FilePath>
@@ -525,6 +530,36 @@
               <FileName>stm32f4xx_hal_uart.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\..\block3-sensor-telemetry\Drivers\STM32F4xx_HAL_Driver\Src\stm32f4xx_hal_uart.c</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
+          <GroupName>FreeRTOS</GroupName>
+          <Files>
+            <File>
+              <FileName>list.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\..\block4-rtos-navigation\ThirdParty\CMSIS-FreeRTOS-10.4.6\Source\list.c</FilePath>
+            </File>
+            <File>
+              <FileName>queue.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\..\block4-rtos-navigation\ThirdParty\CMSIS-FreeRTOS-10.4.6\Source\queue.c</FilePath>
+            </File>
+            <File>
+              <FileName>tasks.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\..\block4-rtos-navigation\ThirdParty\CMSIS-FreeRTOS-10.4.6\Source\tasks.c</FilePath>
+            </File>
+            <File>
+              <FileName>heap_4.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\..\block4-rtos-navigation\ThirdParty\CMSIS-FreeRTOS-10.4.6\Source\portable\MemMang\heap_4.c</FilePath>
+            </File>
+            <File>
+              <FileName>port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\..\block4-rtos-navigation\ThirdParty\CMSIS-FreeRTOS-10.4.6\Source\portable\RVDS\ARM_CM4F\port.c</FilePath>
             </File>
           </Files>
         </Group>

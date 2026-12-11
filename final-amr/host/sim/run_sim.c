@@ -15,6 +15,15 @@ typedef struct {
     float path_length;
     float zero_v_time;
     int replans;
+    float mean_pos_err;
+    float max_pos_err;
+    float final_pos_err;
+    float mean_th_err_deg;
+    float max_th_err_deg;
+    float final_th_err_deg;
+    uint32_t icp_attempts;
+    uint32_t icp_accepted;
+    uint32_t icp_rejected;
 } RunResult;
 
 static uint32_t noise_state = 12345u;
@@ -25,8 +34,9 @@ static float noise(void)
     return ((float)((noise_state >> 8) & 0xFFFFu) / 65535.0f - 0.5f);
 }
 
-static void run_case(SimMaze *maze, int sx, int sy, int gx, int gy, float start_theta,
-                     float speed_scale, bool verbose, RunResult *out)
+static void run_case_drift(SimMaze *maze, int sx, int sy, int gx, int gy, float start_theta,
+                           float speed_scale, float gyro_scale, float gyro_bias,
+                           bool verbose, RunResult *out)
 {
     static AmrMission mission;
     AmrPose start;
@@ -51,6 +61,9 @@ static void run_case(SimMaze *maze, int sx, int sy, int gx, int gy, float start_
     const float dt = 0.02f;
     const int max_steps = 6000; /* 120 s */
     float travelled = 0.0f;
+    double sum_pos_err = 0.0;
+    double sum_th_err_deg = 0.0;
+    int err_samples = 0;
 
     for (int step = 0; step < max_steps; ++step) {
         AmrScanPoint scan[SIM_RAYS];
@@ -70,7 +83,7 @@ static void run_case(SimMaze *maze, int sx, int sy, int gx, int gy, float start_
 
         /* wheel odometry with a small scale error and gyro bias */
         float dv = robot.v * speed_scale;
-        float dw = robot.w * 1.01f + 0.0015f;
+        float dw = robot.w * gyro_scale + gyro_bias;
         odom.x += dv * cosf(odom.theta) * dt;
         odom.y += dv * sinf(odom.theta) * dt;
         odom.theta += dw * dt;
@@ -83,6 +96,16 @@ static void run_case(SimMaze *maze, int sx, int sy, int gx, int gy, float start_
         sim_robot_step(&robot, cmd.v, cmd.w, dt);
         travelled += amr_hypotf(robot.x - before_x, robot.y - before_y);
         if (amr_absf(cmd.v) < 0.02f) out->zero_v_time += dt;
+
+        float pe = amr_hypotf(mission.pose.x - robot.x, mission.pose.y - robot.y);
+        float te = amr_absf(amr_wrap_pi(mission.pose.theta - robot.theta)) * 57.2957795f;
+        sum_pos_err += pe;
+        sum_th_err_deg += te;
+        if (pe > out->max_pos_err) out->max_pos_err = pe;
+        if (te > out->max_th_err_deg) out->max_th_err_deg = te;
+        out->final_pos_err = pe;
+        out->final_th_err_deg = te;
+        ++err_samples;
 
         if (sim_min_range(maze, robot.x, robot.y) < 0.10f) {
             out->collisions++;
@@ -116,6 +139,17 @@ static void run_case(SimMaze *maze, int sx, int sy, int gx, int gy, float start_
     out->return_time = mission.return_time;
     out->path_length = travelled;
     out->replans = mission.replans;
+    out->mean_pos_err = err_samples ? (float)(sum_pos_err / err_samples) : 0.0f;
+    out->mean_th_err_deg = err_samples ? (float)(sum_th_err_deg / err_samples) : 0.0f;
+    out->icp_attempts = mission.icp_attempts;
+    out->icp_accepted = mission.icp_accepted;
+    out->icp_rejected = mission.icp_rejected;
+}
+
+static void run_case(SimMaze *maze, int sx, int sy, int gx, int gy, float start_theta,
+                     float speed_scale, bool verbose, RunResult *out)
+{
+    run_case_drift(maze, sx, sy, gx, gy, start_theta, speed_scale, 1.01f, 0.0015f, verbose, out);
 }
 
 static int run_grid(SimMaze *base, uint32_t seed, int stride, bool verbose)
@@ -250,6 +284,45 @@ int main(int argc, char **argv)
         }
         printf("SUM %u pairs=600 fails=%d over30=%d\n", seed, fails, over30);
         return 0;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "icpcmp") == 0) {
+        const int routes[2][4] = { { 0, 1, 2, 3 }, { 0, 0, 4, 4 } };
+        double sum_mean_xy = 0.0, sum_final_xy = 0.0, sum_mean_th = 0.0, sum_final_th = 0.0;
+        int nruns = 0, done_cnt = 0, coll_cnt = 0;
+        uint32_t acc_tot = 0, att_tot = 0;
+        for (uint32_t seed = 1; seed <= 5; ++seed) {
+            for (int ri = 0; ri < 2; ++ri) {
+                SimMaze m;
+                RunResult r;
+                sim_maze_random(&m, seed);
+                run_case_drift(&m, routes[ri][0], routes[ri][1], routes[ri][2], routes[ri][3],
+                               0.0f, 1.035f, 1.015f, 0.0040f, false, &r);
+                printf("ICP_ROW seed=%u route=(%d,%d)->(%d,%d) done=%d coll=%d et=%.2f rt=%.2f "
+                       "mean_xy=%.3fm max_xy=%.3fm final_xy=%.3fm mean_th=%.2fdeg final_th=%.2fdeg icp=%lu/%lu\n",
+                       seed, routes[ri][0], routes[ri][1], routes[ri][2], routes[ri][3],
+                       r.done ? 1 : 0, r.collisions, r.exit_time, r.return_time,
+                       r.mean_pos_err, r.max_pos_err, r.final_pos_err,
+                       r.mean_th_err_deg, r.final_th_err_deg,
+                       (unsigned long)r.icp_accepted, (unsigned long)r.icp_attempts);
+                sum_mean_xy += r.mean_pos_err;
+                sum_final_xy += r.final_pos_err;
+                sum_mean_th += r.mean_th_err_deg;
+                sum_final_th += r.final_th_err_deg;
+                if (r.done) ++done_cnt;
+                coll_cnt += r.collisions;
+                acc_tot += r.icp_accepted;
+                att_tot += r.icp_attempts;
+                ++nruns;
+            }
+        }
+        printf("ICP_SUMMARY enable=%d runs=%d done=%d coll=%d avg_mean_xy=%.4fm avg_final_xy=%.4fm "
+               "avg_mean_th=%.2fdeg avg_final_th=%.2fdeg icp_acc=%lu/%lu\n",
+               AMR_ENABLE_ICP, nruns, done_cnt, coll_cnt,
+               sum_mean_xy / nruns, sum_final_xy / nruns,
+               sum_mean_th / nruns, sum_final_th / nruns,
+               (unsigned long)acc_tot, (unsigned long)att_tot);
+        return (done_cnt == nruns && coll_cnt == 0) ? 0 : 1;
     }
 
     for (uint32_t seed = 2; seed <= 6; ++seed) {

@@ -47,6 +47,7 @@ typedef struct {
     float t;
     float replan_timer;
     float map_timer;
+    float icp_timer;
     float exit_time;
     float return_time;
     float stuck_timer;
@@ -58,6 +59,11 @@ typedef struct {
     float escape_heading;
     uint16_t map_updates;
     uint16_t replans;
+    uint32_t icp_attempts;
+    uint32_t icp_accepted;
+    uint32_t icp_rejected;
+    float icp_corr_xy_m;
+    float icp_corr_th_rad;
     bool exit_reached;
     bool auto_return;
     bool replan_now;
@@ -68,6 +74,11 @@ void amr_mission_set_goal(AmrMission *mission, float x, float y);
 
 /* Feed the latest dead-reckoned pose (world frame, metres and radians). */
 void amr_mission_set_odom(AmrMission *mission, const AmrPose *odom);
+
+/* Apply time-aligned scan-to-map ICP refinement to mission->pose. */
+bool amr_mission_apply_icp(AmrMission *mission, const AmrScanPoint *scan, int count,
+                           const AmrDelta *odom_since_scan, uint32_t scan_age_ms,
+                           float sweep_move_m, float sweep_turn_rad);
 
 /* Integrate a scan, localise, plan and produce a velocity command. */
 AmrCmd amr_mission_step(AmrMission *mission, const AmrScanPoint *scan, int count, float dt);

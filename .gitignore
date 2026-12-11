@@ -11,3 +11,5 @@ __pycache__/
 /block3-sensor-telemetry/*.log
 /block4-rtos-navigation/**/Build_*/
 /block4-rtos-navigation/**/*.log
+final-amr/firmware/gcc/build/
+final-amr/host/build/

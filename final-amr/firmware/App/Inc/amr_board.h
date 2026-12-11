@@ -78,6 +78,7 @@ static inline int amr_wheel_pi_duty(float target_mps, float measured_mps, float 
 }
 
 void amr_vcp_init(void);
+void amr_board_set_vcp_lock(void (*lock)(void), void (*unlock)(void));
 void amr_vcp_write(const char *text);
 void amr_vcp_printf(const char *format, ...);
 

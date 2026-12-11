@@ -26,10 +26,12 @@ typedef enum {
     AMR_BT_KNOB,
     AMR_BT_KNOB_BENCH,
     AMR_BT_DUMP,
-    AMR_BT_MAPBT
+    AMR_BT_MAPBT,
+    AMR_BT_RTOS_INFO
 } AmrBtCommand;
 
 void amr_bt_init(void);
+void amr_bt_set_estop_isr_hook(void (*hook)(void));
 
 /* Also accept the same commands on the ST-Link virtual COM port (USART2 RX),
  * so a laptop can drive a run over the single USB cable. */

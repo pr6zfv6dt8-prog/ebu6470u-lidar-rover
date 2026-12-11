@@ -25,8 +25,20 @@
 #define AMR_CTRL_DT 0.020f
 #define AMR_REPLAN_PERIOD 2.50f
 #ifndef AMR_ENABLE_ICP
-#define AMR_ENABLE_ICP 0
+#define AMR_ENABLE_ICP 1
 #endif
+
+#define AMR_ICP_PERIOD_S 0.25f
+#define AMR_ICP_MAX_AGE_MS 250u
+#define AMR_ICP_MAX_SWEEP_MOVE_M 0.14f
+#define AMR_ICP_MAX_SWEEP_TURN_RAD 0.12f
+#define AMR_ICP_MAX_RAW_XY_M 0.12f
+#define AMR_ICP_MAX_RAW_TH_RAD 0.10f
+#define AMR_ICP_GAIN_XY 0.35f
+#define AMR_ICP_MAX_STEP_XY_M 0.025f
+#define AMR_ICP_GAIN_TH 0.35f
+#define AMR_ICP_MAX_STEP_TH_RAD 0.025f
+#define AMR_ICP_MIN_EIG 0.045f
 
 #define AMR_V_MAX 0.60f
 #define AMR_V_MIN (-0.15f)

@@ -20,6 +20,14 @@ static uint16_t last_right;
 static uint32_t last_left;
 static float left_trim, right_trim;
 static int left_prev_sign, right_prev_sign;
+static void (*vcp_lock_fn)(void);
+static void (*vcp_unlock_fn)(void);
+
+void amr_board_set_vcp_lock(void (*lock)(void), void (*unlock)(void))
+{
+    vcp_lock_fn = lock;
+    vcp_unlock_fn = unlock;
+}
 
 static char *put_text(char *out, char *end, const char *text)
 {
@@ -79,7 +87,7 @@ static char *put_fixed(char *out, char *end, float value, unsigned decimals)
 
 void amr_vcp_printf(const char *format, ...)
 {
-    char line[384];
+    char line[448];
     char *out = line;
     char *end = line + sizeof line - 1;
     va_list args;
@@ -151,11 +159,13 @@ void amr_vcp_write(const char *text)
 {
     const char *start = text;
 
+    if (vcp_lock_fn) vcp_lock_fn();
     while (*text) {
         while (!(USART2->SR & USART_SR_TXE)) { __NOP(); }
         USART2->DR = (uint8_t)*text++;
     }
     if (amr_bt_mirror()) amr_bt_write_async(start);
+    if (vcp_unlock_fn) vcp_unlock_fn();
 }
 
 void amr_micros_init(void)

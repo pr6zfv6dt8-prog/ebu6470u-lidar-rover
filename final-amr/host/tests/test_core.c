@@ -675,6 +675,107 @@ int main(void)
     check(drift_ok && d_end < 0.25f,
           "drifted goal near wall (gd<=12cm) snaps directly to clear interior of target cell");
 
+    /* ---------------- Hardened Scan-to-Map ICP Tests ---------------- */
+    {
+        static AmrMap icp_map;
+        AmrScanPoint icp_scan[72];
+        int icp_n = 0;
+        AmrPose true_pose = { 0.35f, 0.35f, 0.20f };
+
+        /* Build a corner-room map aligned to 5 cm cell centres (x=0.025, x=0.725, y=0.025, y=0.725 with doorway) */
+        amr_map_reset(&icp_map);
+        for (int k = 0; k < 72; ++k) {
+            float a = (float)k * 6.2831853f / 72.0f;
+            float ga = true_pose.theta + a;
+            float ca = cosf(ga);
+            float sa = sinf(ga);
+            float best = 4.0f;
+            /* West wall x=0.025, East wall x=0.725 (only y<0.38), South wall y=0.025, North wall y=0.725 */
+            if (ca < -1e-4f) { float t = (0.025f - true_pose.x) / ca; if (t > 0.05f && t < best) best = t; }
+            if (ca > 1e-4f)  { float t = (0.725f - true_pose.x) / ca; float wy = true_pose.y + t * sa; if (t > 0.05f && wy < 0.38f && t < best) best = t; }
+            if (sa < -1e-4f) { float t = (0.025f - true_pose.y) / sa; if (t > 0.05f && t < best) best = t; }
+            if (sa > 1e-4f)  { float t = (0.725f - true_pose.y) / sa; if (t > 0.05f && t < best) best = t; }
+            if (best < 3.5f) {
+                icp_scan[icp_n].angle_rad = a;
+                icp_scan[icp_n].range_m = best;
+                ++icp_n;
+            }
+        }
+        amr_map_integrate_scan(&icp_map, true_pose.x, true_pose.y, true_pose.theta, icp_scan, icp_n);
+
+        /* 1) Position + heading error should BOTH shrink on a valid corner-maze match. */
+        AmrPose est = { true_pose.x + 0.05f, true_pose.y - 0.04f, true_pose.theta + 0.06f };
+        AmrIcpResult res;
+        float err_xy0 = amr_hypotf(est.x - true_pose.x, est.y - true_pose.y);
+        float err_th0 = fabsf(amr_wrap_pi(est.theta - true_pose.theta));
+        bool icp_ok = amr_icp_update(&icp_map, icp_scan, icp_n, &est, &res);
+        float err_xy1 = amr_hypotf(est.x - true_pose.x, est.y - true_pose.y);
+        float err_th1 = fabsf(amr_wrap_pi(est.theta - true_pose.theta));
+        check(icp_ok && res.valid && res.reject_reason == AMR_ICP_OK &&
+              err_xy1 < err_xy0 && err_th1 < err_th0,
+              "ICP corrects both XY position and heading error on 2D corner geometry");
+
+        /* 2) Multi-step convergence pulls residual pose error well below 1.5 cm and 0.015 rad. */
+        for (int step = 0; step < 8; ++step) {
+            (void)amr_icp_update(&icp_map, icp_scan, icp_n, &est, &res);
+        }
+        check(amr_hypotf(est.x - true_pose.x, est.y - true_pose.y) < 0.015f &&
+              fabsf(amr_wrap_pi(est.theta - true_pose.theta)) < 0.015f,
+              "Repeated ICP converges within <1.5 cm and <0.015 rad");
+
+        /* 3) Abnormal jump rejection leaves pose untouched. */
+        AmrPose jumped = { true_pose.x + 0.22f, true_pose.y - 0.18f, true_pose.theta };
+        AmrPose saved = jumped;
+        bool jump_ok = amr_icp_update(&icp_map, icp_scan, icp_n, &jumped, &res);
+        check(!jump_ok && !res.valid && jumped.x == saved.x && jumped.y == saved.y && jumped.theta == saved.theta,
+              "ICP rejects large out-of-gate jump and leaves pose unchanged");
+
+        /* 4) 1D degenerate single straight wall rejection. */
+        static AmrMap wall_map;
+        amr_map_reset(&wall_map);
+        feed_wall(&wall_map, 0.35f, 1.50f, 0.0f, 1.05f);
+        AmrScanPoint wall_scan[36];
+        int wn = 0;
+        for (int deg = -60; deg <= 60; deg += 4) {
+            float a = (float)deg * 3.14159265f / 180.0f;
+            float r = (1.05f - 0.35f) / cosf(a);
+            if (r > 0.10f && r < 2.2f) {
+                wall_scan[wn].angle_rad = a;
+                wall_scan[wn].range_m = r;
+                ++wn;
+            }
+        }
+        AmrPose wall_pose = { 0.37f, 1.52f, 0.02f };
+        bool deg_ok = amr_icp_update(&wall_map, wall_scan, wn, &wall_pose, &res);
+        check(!deg_ok && res.reject_reason == AMR_ICP_REJ_DEGENERATE &&
+              wall_pose.x == 0.37f && wall_pose.y == 1.52f,
+              "ICP rejects 1D straight-wall degenerate geometry (prevents corridor slide)");
+
+        /* 5) Mission-level gates: stale scan, high sweep motion, sparse map, and time-aligned offset. */
+        static AmrMission icp_m;
+        amr_mission_init(&icp_m, &true_pose, &goal);
+        check(!amr_mission_apply_icp(&icp_m, icp_scan, icp_n, NULL, 0u, 0.0f, 0.0f) &&
+              icp_m.icp.reject_reason == AMR_ICP_REJ_MAP_SPARSE,
+              "Mission ICP rejects sparse map (<50 occupied cells)");
+
+        icp_m.map = icp_map;
+        check(!amr_mission_apply_icp(&icp_m, icp_scan, icp_n, NULL, 300u, 0.0f, 0.0f) &&
+              icp_m.icp.reject_reason == AMR_ICP_REJ_STALE,
+              "Mission ICP rejects stale scan (>250 ms)");
+        check(!amr_mission_apply_icp(&icp_m, icp_scan, icp_n, NULL, 20u, 0.0f, 0.25f) &&
+              icp_m.icp.reject_reason == AMR_ICP_REJ_MOTION,
+              "Mission ICP rejects sweep with excessive angular motion");
+
+        /* Time-aligned correction: robot moved +0.08 m in X after scan capture, and scan was shifted +0.04 m. */
+        icp_m.pose = (AmrPose){ true_pose.x + 0.08f + 0.04f, true_pose.y - 0.03f, true_pose.theta + 0.04f };
+        AmrDelta odom_after = { 0.08f, 0.0f, 0.0f };
+        bool aligned_ok = amr_mission_apply_icp(&icp_m, icp_scan, icp_n, &odom_after, 40u, 0.02f, 0.01f);
+        check(aligned_ok && icp_m.icp_accepted == 1u &&
+              fabsf(icp_m.pose.x - (true_pose.x + 0.08f)) < 0.04f &&
+              fabsf(icp_m.pose.theta - true_pose.theta) < 0.04f,
+              "Mission ICP aligns scan pose back in time and preserves post-scan motion");
+    }
+
     printf("%s (%d failure(s))\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

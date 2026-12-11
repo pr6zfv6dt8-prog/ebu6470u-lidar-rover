@@ -4,10 +4,25 @@
 #include "amr_types.h"
 #include "ogm.h"
 
+typedef enum {
+    AMR_ICP_OK = 0,
+    AMR_ICP_REJ_FEW_POINTS,
+    AMR_ICP_REJ_FEW_MATCHES,
+    AMR_ICP_REJ_DEGENERATE,
+    AMR_ICP_REJ_HIGH_RMSE,
+    AMR_ICP_REJ_RMSE_WORSE,
+    AMR_ICP_REJ_JUMP,
+    AMR_ICP_REJ_STALE,
+    AMR_ICP_REJ_MOTION,
+    AMR_ICP_REJ_MAP_SPARSE
+} AmrIcpReject;
+
 typedef struct {
     bool valid;
     uint8_t correspondences;
+    uint8_t reject_reason;
     float rmse_m;
+    float min_eig;
     float dx;
     float dy;
     float dtheta;

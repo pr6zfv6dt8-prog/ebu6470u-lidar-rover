@@ -62,6 +62,14 @@ bool amr_icp_update(const AmrMap *map, const AmrScanPoint *scan, int count,
     float sy[ICP_MAX_POINTS];
     int n = 0;
 
+    if (result) {
+        *result = (AmrIcpResult){ 0 };
+    }
+    if (!map || !scan || !pose || !result || count <= 0) {
+        if (result) result->reject_reason = AMR_ICP_REJ_FEW_POINTS;
+        return false;
+    }
+
     for (int i = 0; i < count && n < ICP_MAX_POINTS; i += stride) {
         float r = scan[i].range_m;
         if (r < 0.08f || r > ICP_MAX_RANGE) {
@@ -73,18 +81,42 @@ bool amr_icp_update(const AmrMap *map, const AmrScanPoint *scan, int count,
     }
 
     if (n < 12) {
-        result->valid = false;
+        result->reject_reason = AMR_ICP_REJ_FEW_POINTS;
         return false;
     }
 
-    float px = pose->x;
-    float py = pose->y;
-    float pth = pose->theta;
+    float entry_x = pose->x;
+    float entry_y = pose->y;
     float theta_entry = pose->theta;
-    float total_dx = 0.0f;
-    float total_dy = 0.0f;
-    float total_dth = 0.0f;
-    float rmse = 0.0f;
+    float px = entry_x;
+    float py = entry_y;
+    float pth = theta_entry;
+
+    /* Baseline RMSE at entry pose so ICP cannot accept a worse alignment. */
+    float init_rmse = 99.0f;
+    {
+        float ic = cosf(pth);
+        float is = sinf(pth);
+        float init_sum_d2 = 0.0f;
+        int init_m = 0;
+        for (int i = 0; i < n; ++i) {
+            float wx = px + ic * sx[i] - is * sy[i];
+            float wy = py + is * sx[i] + ic * sy[i];
+            Point2 hit;
+            if (!nearest_occupied(map, wx, wy, &hit)) {
+                continue;
+            }
+            float dx = hit.x - wx;
+            float dy = hit.y - wy;
+            init_sum_d2 += dx * dx + dy * dy;
+            ++init_m;
+        }
+        if (init_m > 0) {
+            init_rmse = sqrtf(init_sum_d2 / (float)init_m);
+        }
+    }
+
+    float rmse = 99.0f;
     int matches = 0;
 
     for (int iter = 0; iter < ICP_ITERATIONS; ++iter) {
@@ -115,7 +147,7 @@ bool amr_icp_update(const AmrMap *map, const AmrScanPoint *scan, int count,
         }
 
         if (m < 10) {
-            result->valid = false;
+            result->reject_reason = AMR_ICP_REJ_FEW_MATCHES;
             return false;
         }
 
@@ -145,10 +177,6 @@ bool amr_icp_update(const AmrMap *map, const AmrScanPoint *scan, int count,
         float ny = ds * px + dc * py + ty;
         float nth = amr_wrap_pi(pth + dth);
 
-        total_dx += nx - px;
-        total_dy += ny - py;
-        total_dth += dth;
-
         px = nx;
         py = ny;
         pth = nth;
@@ -159,10 +187,15 @@ bool amr_icp_update(const AmrMap *map, const AmrScanPoint *scan, int count,
         }
     }
 
-    /* Final residual and inlier count. */
+    /* Final residual, inlier count, and 2D target observability covariance. */
     float c = cosf(pth);
     float s = sinf(pth);
     float sum_d2 = 0.0f;
+    float sum_bx = 0.0f;
+    float sum_by = 0.0f;
+    float sum_bx2 = 0.0f;
+    float sum_by2 = 0.0f;
+    float sum_bxy = 0.0f;
     matches = 0;
     for (int i = 0; i < n; ++i) {
         float wx = px + c * sx[i] - s * sy[i];
@@ -174,26 +207,83 @@ bool amr_icp_update(const AmrMap *map, const AmrScanPoint *scan, int count,
         float dx = hit.x - wx;
         float dy = hit.y - wy;
         sum_d2 += dx * dx + dy * dy;
+        sum_bx += hit.x;
+        sum_by += hit.y;
+        sum_bx2 += hit.x * hit.x;
+        sum_by2 += hit.y * hit.y;
+        sum_bxy += hit.x * hit.y;
         ++matches;
     }
 
     rmse = (matches > 0) ? sqrtf(sum_d2 / (float)matches) : 99.0f;
+    float min_eig = 0.0f;
+    if (matches > 1) {
+        float inv_m = 1.0f / (float)matches;
+        float mx = sum_bx * inv_m;
+        float my = sum_by * inv_m;
+        float cxx = sum_bx2 * inv_m - mx * mx;
+        float cyy = sum_by2 * inv_m - my * my;
+        float cxy = sum_bxy * inv_m - mx * my;
+        float tr = cxx + cyy;
+        float det = cxx * cyy - cxy * cxy;
+        float disc = tr * tr - 4.0f * det;
+        if (disc < 0.0f) disc = 0.0f;
+        min_eig = 0.5f * (tr - sqrtf(disc));
+    }
+
+    float raw_dx = px - entry_x;
+    float raw_dy = py - entry_y;
+    float raw_dth = amr_wrap_pi(pth - theta_entry);
+    float raw_xy = amr_hypotf(raw_dx, raw_dy);
 
     result->correspondences = (uint8_t)(matches > 255 ? 255 : matches);
     result->rmse_m = rmse;
-    result->dx = total_dx;
-    result->dy = total_dy;
-    result->dtheta = total_dth;
+    result->min_eig = min_eig;
+    result->dx = raw_dx;
+    result->dy = raw_dy;
+    result->dtheta = raw_dth;
 
-    bool ok = (matches >= 10) && (matches * 3 >= n) && (rmse < 0.07f) &&
-              (amr_hypotf(total_dx, total_dy) < 0.015f) &&
-              (amr_absf(total_dth) < 0.030f);
-
-    result->valid = ok;
-    if (ok) {
-        pose->x = px;
-        pose->y = py;
-        pose->theta = theta_entry;
+    if (matches < 12 || matches * 2 < n) {
+        result->reject_reason = AMR_ICP_REJ_FEW_MATCHES;
+        return false;
     }
-    return ok;
+    if (min_eig < AMR_ICP_MIN_EIG) {
+        result->reject_reason = AMR_ICP_REJ_DEGENERATE;
+        return false;
+    }
+    if (rmse >= 0.055f) {
+        result->reject_reason = AMR_ICP_REJ_HIGH_RMSE;
+        return false;
+    }
+    if (rmse > init_rmse - 0.0005f) {
+        result->reject_reason = AMR_ICP_REJ_RMSE_WORSE;
+        return false;
+    }
+    if (raw_xy > AMR_ICP_MAX_RAW_XY_M || amr_absf(raw_dth) > AMR_ICP_MAX_RAW_TH_RAD) {
+        result->reject_reason = AMR_ICP_REJ_JUMP;
+        return false;
+    }
+
+    /* Damped, bounded fusion into both position and heading. */
+    float step_x = raw_dx * AMR_ICP_GAIN_XY;
+    float step_y = raw_dy * AMR_ICP_GAIN_XY;
+    float step_xy = amr_hypotf(step_x, step_y);
+    if (step_xy > AMR_ICP_MAX_STEP_XY_M && step_xy > 1.0e-6f) {
+        float scale = AMR_ICP_MAX_STEP_XY_M / step_xy;
+        step_x *= scale;
+        step_y *= scale;
+    }
+    float step_th = amr_clampf(raw_dth * AMR_ICP_GAIN_TH,
+                               -AMR_ICP_MAX_STEP_TH_RAD, AMR_ICP_MAX_STEP_TH_RAD);
+
+    pose->x = entry_x + step_x;
+    pose->y = entry_y + step_y;
+    pose->theta = amr_wrap_pi(theta_entry + step_th);
+
+    result->dx = step_x;
+    result->dy = step_y;
+    result->dtheta = step_th;
+    result->valid = true;
+    result->reject_reason = AMR_ICP_OK;
+    return true;
 }

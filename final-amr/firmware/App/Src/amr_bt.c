@@ -23,6 +23,12 @@ static AmrBtCommand pending;
 static float pending_x;
 static float pending_y;
 static float pending_z;
+static void (*estop_isr_hook)(void);
+
+void amr_bt_set_estop_isr_hook(void (*hook)(void))
+{
+    estop_isr_hook = hook;
+}
 
 static void receive_byte(char c, uint32_t status)
 {
@@ -31,6 +37,7 @@ static void receive_byte(char c, uint32_t status)
     /* Fault injection bypasses the command queue, including when it is full. */
     if (c == '!' && !(status & (USART_SR_FE | USART_SR_NE | USART_SR_PE))) {
         lidar_cut_requested = true;
+        if (estop_isr_hook) estop_isr_hook();
     } else if (next != tail) {
         ring[head] = c;
         head = next;
@@ -80,6 +87,9 @@ void USART3_IRQHandler(void)
 
 void amr_bt_write_async(const char *text)
 {
+    uint32_t mask = __get_PRIMASK();
+
+    __disable_irq();
     while (*text) {
         unsigned next = (tx_head + 1u) % BT_TX_RING;
         if (next == tx_tail) break;
@@ -87,11 +97,17 @@ void amr_bt_write_async(const char *text)
         tx_head = next;
     }
     USART3->CR1 |= USART_CR1_TXEIE;
+    __set_PRIMASK(mask);
 }
 
 unsigned amr_bt_tx_free(void)
 {
-    unsigned used = (tx_head + BT_TX_RING - tx_tail) % BT_TX_RING;
+    uint32_t mask = __get_PRIMASK();
+    unsigned used;
+
+    __disable_irq();
+    used = (tx_head + BT_TX_RING - tx_tail) % BT_TX_RING;
+    __set_PRIMASK(mask);
 
     return BT_TX_RING - 1u - used;
 }
@@ -250,6 +266,8 @@ static void handle_line(const char *text)
         pending = AMR_BT_DUMP;
     } else if (text[0] == 'B' || text[0] == 'b') {
         pending = AMR_BT_MAPBT;
+    } else if ((text[0] == 'I' || text[0] == 'i') && text[1] == '\0') {
+        pending = AMR_BT_RTOS_INFO;
     } else if (text[0] == '?') {
         amr_bt_write_async("OK\r\n");
     }

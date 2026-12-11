@@ -37,6 +37,7 @@ void amr_mission_set_goal(AmrMission *m, float x, float y)
     m->last_cmd = (AmrCmd){ 0.0f, 0.0f };
     m->t = 0.0f;
     m->replan_timer = 0.0f;
+    m->icp_timer = 0.0f;
     m->no_path_timer = 0.0f;
     m->stuck_timer = 0.0f;
     m->block_timer = 0.0f;
@@ -50,6 +51,66 @@ void amr_mission_set_goal(AmrMission *m, float x, float y)
 void amr_mission_set_odom(AmrMission *m, const AmrPose *odom)
 {
     m->odom = *odom;
+}
+
+bool amr_mission_apply_icp(AmrMission *m, const AmrScanPoint *scan, int count,
+                           const AmrDelta *odom_since_scan, uint32_t scan_age_ms,
+                           float sweep_move_m, float sweep_turn_rad)
+{
+    AmrIcpResult icp = { 0 };
+    AmrPose scan_pose;
+
+    if (!m) return false;
+    ++m->icp_attempts;
+
+    if (!scan || count < 12) {
+        icp.reject_reason = AMR_ICP_REJ_FEW_POINTS;
+        m->icp = icp;
+        ++m->icp_rejected;
+        return false;
+    }
+    if (scan_age_ms > AMR_ICP_MAX_AGE_MS) {
+        icp.reject_reason = AMR_ICP_REJ_STALE;
+        m->icp = icp;
+        ++m->icp_rejected;
+        return false;
+    }
+    if (sweep_move_m > AMR_ICP_MAX_SWEEP_MOVE_M ||
+        amr_absf(sweep_turn_rad) > AMR_ICP_MAX_SWEEP_TURN_RAD ||
+        amr_absf(m->last_cmd.w) > 0.45f) {
+        icp.reject_reason = AMR_ICP_REJ_MOTION;
+        m->icp = icp;
+        ++m->icp_rejected;
+        return false;
+    }
+    if (amr_map_occupied_count(&m->map) < 50u) {
+        icp.reject_reason = AMR_ICP_REJ_MAP_SPARSE;
+        m->icp = icp;
+        ++m->icp_rejected;
+        return false;
+    }
+
+    scan_pose = m->pose;
+    if (odom_since_scan) {
+        scan_pose.x -= odom_since_scan->x;
+        scan_pose.y -= odom_since_scan->y;
+        scan_pose.theta = amr_wrap_pi(scan_pose.theta - odom_since_scan->theta);
+    }
+
+    if (amr_icp_update(&m->map, scan, count, &scan_pose, &icp)) {
+        m->pose.x += icp.dx;
+        m->pose.y += icp.dy;
+        m->pose.theta = amr_wrap_pi(m->pose.theta + icp.dtheta);
+        m->icp = icp;
+        ++m->icp_accepted;
+        m->icp_corr_xy_m += amr_hypotf(icp.dx, icp.dy);
+        m->icp_corr_th_rad += amr_absf(icp.dtheta);
+        return true;
+    }
+
+    m->icp = icp;
+    ++m->icp_rejected;
+    return false;
 }
 
 static bool path_remaining_clear(const AmrMission *m)
@@ -234,29 +295,17 @@ AmrCmd amr_mission_step_with_clearance(AmrMission *m, const AmrScanPoint *scan, 
     predicted.y = m->pose.y + dy;
     predicted.theta = amr_wrap_pi(m->pose.theta + dth);
     m->last_odom = m->odom;
+    m->pose = predicted;
 
 #if AMR_ENABLE_ICP
-    bool icp_gate = (amr_absf(m->last_cmd.v) > 0.05f) && (amr_absf(m->last_cmd.w) < 0.40f);
-    if (do_map && icp_gate && amr_map_occupied_count(&m->map) > 40) {
-        AmrIcpResult icp;
-        float keep_x = predicted.x;
-        float keep_y = predicted.y;
-        float keep_th = predicted.theta;
-        if (amr_icp_update(&m->map, scan, count, &predicted, &icp)) {
-            m->pose = predicted;
-            m->icp = icp;
-        } else {
-            m->pose.x = keep_x;
-            m->pose.y = keep_y;
-            m->pose.theta = keep_th;
-            m->icp = icp;
-        }
-    } else {
-        m->pose = predicted;
-        m->icp.valid = false;
+    m->icp_timer += dt;
+    if (scan && count > 0 && m->icp_timer >= AMR_ICP_PERIOD_S) {
+        m->icp_timer = 0.0f;
+        (void)amr_mission_apply_icp(m, scan, count, NULL, 0u,
+                                    amr_absf(m->last_cmd.v) * 0.10f,
+                                    amr_absf(m->last_cmd.w) * 0.10f);
     }
 #else
-    m->pose = predicted;
     m->icp.valid = false;
 #endif
 

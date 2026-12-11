@@ -1,6 +1,8 @@
 # 雷达小车 · STM32 自主导航
 
-> **FINAL-TEST** 把自动寻路、Rotation X3 直行与架空调速、雷达断连急停放在同一套固件和面板。参见 [发布与部署手册](releases/FINAL-TEST/README.md) 和 [代码来源清单](releases/FINAL-TEST/SOURCE-ORIGINS.md)。
+> **Submission（最终交付版）** 在 **FINAL-TEST** 全部功能基础上，正式接入 **FreeRTOS V10.4.6 多任务实时控制** 与 **Scan-to-Map ICP 定位融合闭环**，并提供可直接烧录的 HEX 与产品视频/报告交接稿。参见 [Submission 发布手册](releases/Submission/README.md) · [产品视频与报告交接稿](releases/Submission/VIDEO_AND_REPORT_HANDOVER.md)。
+>
+> **FINAL-TEST（基线回滚版）** 把自动寻路、Rotation X3 直行与架空调速、雷达断连急停放在同一套固件和面板。参见 [发布与部署手册](releases/FINAL-TEST/README.md) 和 [代码来源清单](releases/FINAL-TEST/SOURCE-ORIGINS.md)。
 
 基于 NUCLEO-F446RE 的个人课程项目。从单侧电机调速出发，逐步加入传感器、无线遥测和实车导航。
 
