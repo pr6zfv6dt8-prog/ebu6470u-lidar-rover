@@ -211,6 +211,7 @@ export const EngineeringDrawer: React.FC = () => {
                 <div className="text-xs font-semibold text-slate-200 mb-2">实车诊断与台架快捷指令</div>
                 <div className="flex flex-wrap gap-1.5">
                   {[
+                    ['I', 'I RTOS/ICP诊断'],
                     ['V', 'V 雷达探针'],
                     ['B', 'B 蓝牙拉图'],
                     ['D', 'D USB全图'],
@@ -286,7 +287,17 @@ export const EngineeringDrawer: React.FC = () => {
                       <span className={item.dir === 'tx' ? 'text-amber-400 font-bold' : 'text-cyan-400'}>
                         {item.dir === 'tx' ? 'TX >' : 'RX <'}
                       </span>
-                      <span className="text-slate-300 break-all">{item.line}</span>
+                      <span
+                        className={
+                          item.line.startsWith('RTOS ')
+                            ? 'text-emerald-300 font-semibold break-all'
+                            : item.line.includes('icpa=')
+                              ? 'text-cyan-100 break-all'
+                              : 'text-slate-300 break-all'
+                        }
+                      >
+                        {item.line}
+                      </span>
                     </div>
                   ))
                 )}
@@ -303,9 +314,16 @@ export const EngineeringDrawer: React.FC = () => {
                   type="text"
                   value={rawInput}
                   onChange={(e) => setRawInput(e.target.value)}
-                  placeholder="发送原始串口命令（如 S 0.35 0.35 / V / B / ?），单条发送勿用 | 连发"
+                  placeholder="发送原始串口命令（如 I / S 0.35 0.35 / V / B / ?），单条发送勿用 | 连发"
                   className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-1 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
                 />
+                <button
+                  type="button"
+                  onClick={() => sendRaw('I')}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-mono font-bold text-xs cursor-pointer shrink-0"
+                >
+                  发 I (RTOS)
+                </button>
                 <button
                   type="submit"
                   className="px-3 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-1 cursor-pointer"

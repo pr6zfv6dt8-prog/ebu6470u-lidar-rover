@@ -59,10 +59,11 @@ def load_backend_module():
 
 def wait_for_server(port: int, timeout_s: float = 12.0) -> bool:
     url = f"http://127.0.0.1:{port}/api/status"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:
+            with opener.open(url, timeout=1.0) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -123,6 +124,9 @@ def set_windows_app_id() -> None:
 
 
 def main() -> int:
+    for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        os.environ.pop(proxy_key, None)
+    os.environ["NO_PROXY"] = "127.0.0.1,localhost"
     os.chdir(str(REPO_ROOT))
     if sys.stdout is None or sys.stderr is None:
         log_fh = open(DASHBOARD_DIR / "desktop_app.log", "a", encoding="utf-8")

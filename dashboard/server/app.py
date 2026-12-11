@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -172,11 +173,30 @@ def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
     except ValueError:
         return None
 
+    icp_acc = 0
+    icp_att = 0
+    if "icpa" in kv:
+        try:
+            ip_parts = kv["icpa"].split("/")
+            icp_acc = int(ip_parts[0]) if len(ip_parts) > 0 and ip_parts[0] else 0
+            icp_att = int(ip_parts[1]) if len(ip_parts) > 1 and ip_parts[1] else 0
+        except ValueError:
+            icp_acc, icp_att = 0, 0
+    rtos_heap: Optional[int] = None
+    if "heap" in kv:
+        try:
+            rtos_heap = int(kv["heap"])
+        except ValueError:
+            rtos_heap = None
+
     return {
         "state": kv.get("st", "IDLE"),
         "run": int(kv.get("run", "0")),
         "pose": [px, py, pth],
         "icp": int(kv.get("icp", "0")),
+        "icp_accepted": icp_acc,
+        "icp_attempts": icp_att,
+        "rtos_heap": rtos_heap,
         "map_occ": int(kv.get("map", "0")),
         "path_len": int(kv.get("path", "0")),
         "no_path_s": float(kv.get("np", "0")),
@@ -213,6 +233,33 @@ def parse_amr_line(line: str) -> Optional[Dict[str, Any]]:
         "exit_time_s": float(kv.get("et", "0")),
         "return_time_s": float(kv.get("rt", "0")),
     }
+
+
+def _is_bt_incoming_port(port_info: Any) -> bool:
+    hwid = (getattr(port_info, "hwid", "") or "").upper()
+    if "BTHENUM" not in hwid:
+        return False
+    if "000000000000" in hwid:
+        return True
+    return "LOCALMFG&0000" in hwid and "04260317056E" not in hwid
+
+
+def _find_bt_outgoing_com(addr_hex: str = "04260317056E") -> Optional[str]:
+    if list_ports is None:
+        return None
+    target = addr_hex.replace(":", "").replace("-", "").upper()
+    for p in list_ports.comports():
+        hwid = (getattr(p, "hwid", "") or "").upper()
+        if "BTHENUM" in hwid and target and target in hwid and not _is_bt_incoming_port(p):
+            return str(p.device)
+    return None
+
+
+def _format_bt_mac(addr_hex: str) -> str:
+    clean = addr_hex.replace(":", "").replace("-", "").upper()
+    if len(clean) == 12:
+        return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+    return addr_hex
 
 
 def parse_l_frame(line: str) -> Optional[List[float]]:
@@ -260,6 +307,7 @@ class RoverHub:
 
         # Live serial / BT-RFCOMM state
         self.ser: Optional[Any] = None
+        self.bt_sock: Optional[Any] = None
         self.bt_proc: Optional[subprocess.Popen] = None
         self.bt_write_lock = threading.Lock()
         self.serial_port: str = "BT-RFCOMM"
@@ -590,11 +638,24 @@ class RoverHub:
     def list_serial_ports(self) -> List[Dict[str, str]]:
         result: List[Dict[str, str]] = []
         if os.name == "nt":
-            result.append({"port": "BT-RFCOMM", "desc": "Rover Bluetooth RFCOMM (04:26:03:17:05:6E)"})
-        result.append({"port": "MOCK-ROVER", "desc": "虚拟实车回放 (离线测试 1Hz 平滑/拉图/看门狗)"})
+            result.append({"port": "BT-RFCOMM", "desc": "HC-04 蓝牙直连 (04:26:03:17:05:6E · 推荐)"})
+        bt_out: List[Dict[str, str]] = []
+        normal_ports: List[Dict[str, str]] = []
+        bt_in: List[Dict[str, str]] = []
         if list_ports is not None:
             for p in list_ports.comports():
-                result.append({"port": p.device, "desc": p.description or p.device})
+                hwid = (getattr(p, "hwid", "") or "").upper()
+                desc = p.description or p.device
+                if _is_bt_incoming_port(p):
+                    bt_in.append({"port": p.device, "desc": f"{desc} [Windows 蓝牙入站死口 · 勿选]"})
+                elif "BTHENUM" in hwid and "04260317056E" in hwid:
+                    bt_out.append({"port": p.device, "desc": f"{desc} [HC-04 蓝牙出站串口 · 备用]"})
+                else:
+                    normal_ports.append({"port": p.device, "desc": desc})
+        result.extend(bt_out)
+        result.append({"port": "MOCK-ROVER", "desc": "虚拟实车回放 (离线测试 1Hz 平滑/拉图/看门狗)"})
+        result.extend(normal_ports)
+        result.extend(bt_in)
         return result
 
     async def connect_serial(self, port: str, baud: int) -> Dict[str, Any]:
@@ -647,81 +708,124 @@ class RoverHub:
             await self.broadcast(self.status_snapshot())
             return {"ok": True, "port": self.serial_port, "baud": baud}
 
+        incoming_ports = (
+            {p.device.upper() for p in list_ports.comports() if _is_bt_incoming_port(p)}
+            if list_ports is not None
+            else set()
+        )
+        redirected_from = port if port.upper() in incoming_ports else None
         existing_com = {p.device.upper() for p in list_ports.comports()} if list_ports is not None else set()
         use_bt_bridge = (
             os.name == "nt"
             and (
                 port.upper().startswith("BT")
+                or redirected_from is not None
                 or (port.upper() == "COM7" and "COM7" not in existing_com)
             )
         )
 
         if use_bt_bridge:
-            bridge_ps1 = Path(__file__).resolve().parent / "bt_rfcomm_bridge.ps1"
             addr = "04260317056E"
             if ":" in port:
                 cand = port.split(":", 1)[1].replace(":", "").strip()
                 if len(cand) == 12:
                     addr = cand
 
-            def _open_bt() -> subprocess.Popen:
-                proc = subprocess.Popen(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-File",
-                        str(bridge_ps1),
-                        "-AddressHex",
-                        addr,
-                    ],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
+            if redirected_from:
+                await self.broadcast(
+                    {
+                        "type": "terminal",
+                        "dir": "tx",
+                        "line": f"[BT-AUTO] 检测到 {redirected_from} 为 Windows 蓝牙入站端口（无数据通路），已自动改用 HC-04 蓝牙直连 ({addr})",
+                    }
                 )
-                ready = proc.stdout.readline().strip() if proc.stdout else ""
-                if ready != "BT_BRIDGE_READY":
-                    err = proc.stderr.read().strip() if proc.stderr else ""
+
+            mac_colon = _format_bt_mac(addr)
+            rfcomm_err: Optional[str] = None
+            if hasattr(socket, "AF_BLUETOOTH") and hasattr(socket, "BTPROTO_RFCOMM"):
+                def _open_rfcomm_sock() -> socket.socket:
+                    sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+                    sock.settimeout(6.0)
                     try:
-                        proc.kill()
+                        sock.connect((mac_colon, 1))
                     except Exception:
-                        pass
-                    raise RuntimeError(err or ready or "BT RFCOMM handshake failed")
-                return proc
+                        sock.close()
+                        raise
+                    sock.settimeout(0.25)
+                    return sock
 
-            try:
-                self.bt_proc = await asyncio.wait_for(asyncio.to_thread(_open_bt), timeout=25.0)
-            except Exception as exc:
-                self.bt_proc = None
-                return {"ok": False, "error": f"打开蓝牙 RFCOMM ({addr}) 失败: {exc}"}
+                try:
+                    self.bt_sock = await asyncio.wait_for(asyncio.to_thread(_open_rfcomm_sock), timeout=7.0)
+                except Exception as exc:
+                    self.bt_sock = None
+                    rfcomm_err = str(exc)
 
-            self.serial_port = f"BT:{addr}"
-            self.bt_auto_reconnect_port = self.serial_port
-            self.serial_baud = baud
-            self.serial_connected = True
-            self.start_set_since_connect = False
-            self.last_live_telemetry_at = time.time()
-            self.telemetry_silence_s = 0.0
-            self.wd_accum = [0.0, 0.0]
-            self.live_grid = ["U"] * (MAP_W * MAP_H)
-            self.live_lo = [0] * (MAP_W * MAP_H)
-            self.host_live_grid = ["U"] * (MAP_W * MAP_H)
-            self.host_live_lo = [0] * (MAP_W * MAP_H)
-            self.stm32_readback_grid = ["U"] * (MAP_W * MAP_H)
-            self.stm32_map_kind = None
-            self.stm32_map_ts = None
-            self.last_amr_imu_samples = None
-            self.last_amr_wall_ts = None
-            self.serial_stop_evt.clear()
-            self.serial_thread = threading.Thread(target=self._bt_reader_worker, daemon=True)
-            self.serial_thread.start()
-            await self.broadcast(self.status_snapshot())
-            return {"ok": True, "port": self.serial_port, "baud": baud}
+            if self.bt_sock is not None:
+                self.serial_port = f"BT:{addr}"
+                self.bt_auto_reconnect_port = self.serial_port
+                self.serial_baud = baud
+                self.serial_connected = True
+                self.start_set_since_connect = False
+                self.last_live_telemetry_at = time.time()
+                self.telemetry_silence_s = 0.0
+                self.wd_accum = [0.0, 0.0]
+                self.live_grid = ["U"] * (MAP_W * MAP_H)
+                self.live_lo = [0] * (MAP_W * MAP_H)
+                self.host_live_grid = ["U"] * (MAP_W * MAP_H)
+                self.host_live_lo = [0] * (MAP_W * MAP_H)
+                self.stm32_readback_grid = ["U"] * (MAP_W * MAP_H)
+                self.stm32_map_kind = None
+                self.stm32_map_ts = None
+                self.last_amr_imu_samples = None
+                self.last_amr_wall_ts = None
+                self.serial_stop_evt.clear()
+                self.serial_thread = threading.Thread(target=self._bt_sock_reader_worker, daemon=True)
+                self.serial_thread.start()
+                await self.broadcast(self.status_snapshot())
+                return {"ok": True, "port": self.serial_port, "baud": baud}
+
+            # Fallback 1: dedicated HC-04 Outgoing COM port (e.g., COM8) if present
+            out_com = _find_bt_outgoing_com(addr)
+            if out_com and serial is not None:
+                try:
+                    def _open_out_com() -> Any:
+                        s = serial.Serial()
+                        s.port = out_com
+                        s.baudrate = baud
+                        s.dtr = False
+                        s.rts = False
+                        s.timeout = 0.08
+                        s.write_timeout = 0.6
+                        s.open()
+                        return s
+
+                    self.ser = await asyncio.wait_for(asyncio.to_thread(_open_out_com), timeout=6.0)
+                    self.serial_port = out_com
+                    self.bt_auto_reconnect_port = f"BT:{addr}"
+                    self.serial_baud = baud
+                    self.serial_connected = True
+                    self.start_set_since_connect = False
+                    self.last_live_telemetry_at = time.time()
+                    self.telemetry_silence_s = 0.0
+                    self.wd_accum = [0.0, 0.0]
+                    self.live_grid = ["U"] * (MAP_W * MAP_H)
+                    self.live_lo = [0] * (MAP_W * MAP_H)
+                    self.serial_stop_evt.clear()
+                    self.serial_thread = threading.Thread(target=self._serial_reader_worker, daemon=True)
+                    self.serial_thread.start()
+                    await self.broadcast(
+                        {"type": "terminal", "dir": "tx", "line": f"[BT-AUTO] 原生 RFCOMM 未通，已回退连接出站串口 {out_com}@{baud}"}
+                    )
+                    await self.broadcast(self.status_snapshot())
+                    return {"ok": True, "port": out_com, "baud": baud}
+                except Exception as com_exc:
+                    self.ser = None
+                    rfcomm_err = f"RFCOMM={rfcomm_err or 'unavailable'}; {out_com}={com_exc}"
+
+            return {
+                "ok": False,
+                "error": f"蓝牙连接 ({mac_colon}) 失败: {rfcomm_err or '模块未响应'}。请确认①小车电池已开且 JP5=E5V、②HC-04 指示灯正在快闪（未被手机或其它电脑占用）。",
+            }
 
         if serial is None:
             return {"ok": False, "error": "pyserial 未安装"}
@@ -781,6 +885,12 @@ class RoverHub:
                 except Exception:
                     pass
             self.bt_proc = None
+        if self.bt_sock is not None:
+            try:
+                self.bt_sock.close()
+            except Exception:
+                pass
+            self.bt_sock = None
         if self.ser is not None:
             try:
                 self.ser.close()
@@ -798,6 +908,13 @@ class RoverHub:
                 with self.bt_write_lock:
                     self.bt_proc.stdin.write(cmd.strip() + "\n")
                     self.bt_proc.stdin.flush()
+                return True
+            except Exception:
+                return False
+        if self.bt_sock is not None:
+            try:
+                with self.bt_write_lock:
+                    self.bt_sock.sendall((cmd.strip() + "\r\n").encode("ascii", errors="ignore"))
                 return True
             except Exception:
                 return False
@@ -824,6 +941,32 @@ class RoverHub:
                 continue
             if self.loop:
                 asyncio.run_coroutine_threadsafe(self._on_serial_line(clean), self.loop)
+        self.serial_connected = False
+        if self.loop:
+            asyncio.run_coroutine_threadsafe(self.broadcast(self.status_snapshot()), self.loop)
+
+    def _bt_sock_reader_worker(self) -> None:
+        buf = ""
+        sock = self.bt_sock
+        while not self.serial_stop_evt.is_set() and sock is not None:
+            try:
+                chunk = sock.recv(1024)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            except Exception:
+                break
+            if not chunk:
+                break
+            buf += chunk.decode("ascii", errors="replace")
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                clean = line.strip("\r\n")
+                if not clean.strip():
+                    continue
+                if self.loop:
+                    asyncio.run_coroutine_threadsafe(self._on_serial_line(clean), self.loop)
         self.serial_connected = False
         if self.loop:
             asyncio.run_coroutine_threadsafe(self.broadcast(self.status_snapshot()), self.loop)
@@ -913,6 +1056,18 @@ class RoverHub:
                 return
 
         await self.broadcast({"type": "terminal", "dir": "rx", "line": stripped})
+
+        # 2.4) Submission FreeRTOS + ICP diagnostic response `RTOS heap=...`
+        if stripped.startswith("RTOS "):
+            await self.broadcast(
+                {
+                    "type": "rtos_info",
+                    "raw": stripped,
+                    "ts": time.strftime("%H:%M:%S"),
+                },
+                record=True,
+            )
+            return
 
         # 2.5) Immediate FAULT transition line `FAULT fs=0x.. was=0x.. es=..`
         if stripped.startswith("FAULT "):
@@ -1059,6 +1214,10 @@ class RoverHub:
                 "iz_ms": amr["iz_ms"],
                 "oz_ms": amr["oz_ms"],
                 "map_occ": amr["map_occ"],
+                "icp": amr["icp"],
+                "icp_accepted": amr["icp_accepted"],
+                "icp_attempts": amr["icp_attempts"],
+                "rtos_heap": amr["rtos_heap"],
                 "path_len": amr["path_len"],
                 "gd": amr["gd"],
                 "scan_pts": amr["scan_pts"],

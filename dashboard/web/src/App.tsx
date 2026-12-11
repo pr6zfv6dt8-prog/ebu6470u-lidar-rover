@@ -28,7 +28,7 @@ import { ProductShowcasePanel } from './components/ProductShowcasePanel';
 
 export const App: React.FC = () => {
   const ui = useRoverUi();
-  const [portInput, setPortInput] = useState('COM7');
+  const [portInput, setPortInput] = useState('BT-RFCOMM');
   const [baudInput, setBaudInput] = useState(9600);
   const [shotToast, setShotToast] = useState(false);
 
@@ -152,8 +152,8 @@ export const App: React.FC = () => {
                 value={portInput}
                 onChange={(e) => setPortInput(e.target.value)}
                 list="com-ports-list"
-                className="w-14 bg-transparent font-mono text-slate-200 focus:outline-none"
-                placeholder="COM7"
+                className="w-20 bg-transparent font-mono text-slate-200 focus:outline-none"
+                placeholder="BT-RFCOMM"
               />
               <datalist id="com-ports-list">
                 {ui.ports.map((p) => (
